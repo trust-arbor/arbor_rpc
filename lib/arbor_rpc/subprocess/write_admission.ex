@@ -16,6 +16,7 @@ defmodule Arbor.RPC.Subprocess.WriteAdmission do
   #
   # Two flags sit in an atomics array: 1: sealed, 2: a drain wake is queued.
   @maintenance_count 32
+  @reserve_attempts 64
   @maintenance_ms 5
   @sealed 1
   @wake 2
@@ -91,7 +92,7 @@ defmodule Arbor.RPC.Subprocess.WriteAdmission do
     charge = size + :erlang.external_size({token, %{entry | bytes: 9_223_372_036_854_775_807}})
     entry = %{entry | bytes: charge}
     fits? = fn {count, bytes} -> count <= count_limit and bytes <= byte_limit end
-    {count, bytes} = pending(table)
+    {count, bytes} = total(rows(table))
 
     cond do
       expired?(deadline) ->
@@ -106,29 +107,61 @@ defmodule Arbor.RPC.Subprocess.WriteAdmission do
 
       true ->
         :ets.insert(table, {token, charge, entry})
+        confirm(table, token, entry, fits?, flags, @reserve_attempts)
+    end
+  end
 
+  # Admitted only when every row in the table, this one included, fits. When
+  # the rows that are over are other reservations still in progress, the
+  # newest of them withdraws and the others look again, so a burst racing for
+  # the last credits fills them instead of refusing every caller.
+  defp confirm(table, token, entry, fits?, flags, attempts) do
+    rows = rows(table)
+    reserving = fn {_charge, row} -> :atomics.get(row.phase, 1) == -2 end
+    others_reserving = Enum.filter(rows, &(reserving.(&1) and elem(&1, 1).order != entry.order))
+
+    cond do
+      expired?(entry.deadline) ->
+        abandon(table, token)
+        {:error, :timeout}
+
+      fits?.(total(rows)) ->
         cond do
-          not fits?.(pending(table)) ->
-            abandon(table, token)
-            {:error, :backpressure}
-
           # A seal that missed this row leaves it to its producer.
-          sealed?(flags) or :atomics.compare_exchange(phase, 1, -2, -1) != :ok ->
+          sealed?(flags) ->
             abandon(table, token)
             {:error, :closed}
 
-          true ->
+          :atomics.compare_exchange(entry.phase, 1, -2, -1) == :ok ->
             {:ok, entry}
+
+          # Maintenance retired the row: sealed, or its deadline passed.
+          true ->
+            abandon(table, token)
+            if sealed?(flags), do: {:error, :closed}, else: {:error, :timeout}
         end
+
+      attempts > 0 and fits?.(total(rows -- others_reserving)) and
+          Enum.any?(others_reserving, fn {_charge, row} -> row.order > entry.order end) ->
+        :erlang.yield()
+        confirm(table, token, entry, fits?, flags, attempts - 1)
+
+      true ->
+        abandon(table, token)
+        {:error, :backpressure}
     end
   end
 
   # Every row counts, including one still being reserved.
-  defp pending(table) do
-    table
-    |> :ets.select([{{:"$1", :"$2", :_}, [{:is_reference, :"$1"}], [:"$2"]}])
-    |> Enum.reduce({0, 0}, fn charge, {count, bytes} -> {count + 1, bytes + charge} end)
-  end
+  defp rows(table),
+    do:
+      :ets.select(table, [{{:"$1", :"$2", :"$3"}, [{:is_reference, :"$1"}], [{{:"$2", :"$3"}}]}])
+
+  defp total(rows),
+    do:
+      Enum.reduce(rows, {0, 0}, fn {charge, _row}, {count, bytes} ->
+        {count + 1, bytes + charge}
+      end)
 
   defp publish(table, actor, token, entry, data, deadline) do
     binary = IO.iodata_to_binary(data)

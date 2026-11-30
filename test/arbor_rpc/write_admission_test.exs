@@ -472,9 +472,9 @@ defmodule Arbor.RPC.Subprocess.WriteAdmissionTest do
       Enum.each(producers, &Process.exit(&1, :kill))
     end
 
-    eventually(fn -> WriteAdmission.stats(table).pending_writes == 0 end)
+    # A row whose producer died while reserving is removed by maintenance.
+    eventually(fn -> WriteAdmission.entries(table) == [] end)
     assert %{pending_writes: 0, pending_write_bytes: 0} = WriteAdmission.stats(table)
-    assert WriteAdmission.entries(table) == []
     for _ <- 1..4, do: assert(:ok = Subprocess.write(handle, payload))
     close_proven(handle)
   end

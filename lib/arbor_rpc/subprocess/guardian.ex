@@ -41,9 +41,6 @@ defmodule Arbor.RPC.Subprocess.Guardian do
   def ack(pid, generation, sequence),
     do: GenServer.cast(pid, {generation, self(), {:ack, sequence}})
 
-  # The Actor framed held output: a reader is still draining an exited child.
-  def progress(pid, generation), do: GenServer.cast(pid, {generation, self(), :progress})
-
   defp call(pid, generation, request, timeout) do
     GenServer.call(pid, {generation, request}, timeout)
   catch
@@ -94,8 +91,7 @@ defmodule Arbor.RPC.Subprocess.Guardian do
          deferred: [],
          deferred_since: nil,
          retry_timer: nil,
-         cleanup_timer: nil,
-         progress_at: nil
+         cleanup_timer: nil
        }, {:continue, :credit}}
     else
       {:error, reason} -> {:stop, reason}
@@ -229,12 +225,7 @@ defmodule Arbor.RPC.Subprocess.Guardian do
       when generation == state.generation and actor == state.actor and sequence == state.chunk and
              is_integer(sequence) and sequence > 0 do
     state = control(%{state | chunk: nil}, :credit, sequence)
-    {:noreply, state |> extend_drain(false) |> terminal()}
-  end
-
-  def handle_cast({generation, actor, :progress}, state)
-      when generation == state.generation and actor == state.actor do
-    {:noreply, extend_drain(state, true)}
+    {:noreply, terminal(state)}
   end
 
   def handle_cast(_message, state), do: {:noreply, state}
@@ -278,7 +269,7 @@ defmodule Arbor.RPC.Subprocess.Guardian do
   def handle_info({:write_timeout, sequence}, %{write: {sequence, from, _timer, context}} = state) do
     WriteAdmission.uncertain(context, {:error, :write_admission_timeout})
     GenServer.reply(from, {:uncertain, {:error, :write_admission_timeout}})
-    {:noreply, begin_cleanup(%{state | write: nil}, :prompt)}
+    {:noreply, terminal(begin_cleanup(%{state | write: nil}, :prompt))}
   end
 
   def handle_info({:retry_control, ref}, %{retry_timer: {ref, _timer}} = state),
@@ -290,14 +281,6 @@ defmodule Arbor.RPC.Subprocess.Guardian do
   def handle_info(:cleanup_timeout, %{receipt: nil} = state),
     do: {:noreply, terminal(fail(state, :cleanup_timeout))}
 
-  # While a reader is still draining an exited child's output, the receipt
-  # and the helper stay; the drain's own inactivity limit ends that.
-  def handle_info(:receipt_expired, %{terminal_sent: false, vendor_status: status} = state)
-      when not is_nil(status) do
-    Process.send_after(self(), :receipt_expired, state.limits.receipt_retention)
-    {:noreply, state}
-  end
-
   def handle_info(:receipt_expired, state), do: {:stop, :normal, state}
 
   def handle_info({:final_output_timeout, ref}, %{completion_timer: {ref, _timer}} = state)
@@ -307,7 +290,7 @@ defmodule Arbor.RPC.Subprocess.Guardian do
     {:noreply, %{state | terminal_sent: true}}
   end
 
-  # Terminal already sent, or a limit that progress has since replaced.
+  # Terminal already sent.
   def handle_info({:final_output_timeout, _ref}, state), do: {:noreply, state}
 
   def handle_info({:DOWN, monitor, :process, _pid, _reason}, state)
@@ -324,6 +307,9 @@ defmodule Arbor.RPC.Subprocess.Guardian do
   end
 
   defp event({:vendor_exit, status}, %{vendor_status: nil} = state) do
+    # The Actor stops holding output back once the child has exited, so what
+    # is left in the pipe is collected well inside the retention below.
+    send_event(state, :vendor_exited)
     begin_cleanup(arm_completion(%{state | vendor_status: status}))
   end
 
@@ -454,9 +440,7 @@ defmodule Arbor.RPC.Subprocess.Guardian do
 
   defp sent(state, _type), do: state
 
-  # The output of an exited child is collected until the reader has been idle
-  # for `closed_retention`. Each returned credit, and each report that held
-  # output was framed, restarts that limit and keeps the helper from retiring.
+  # The output of an exited child is collected for `closed_retention`.
   defp arm_completion(state) do
     ref = make_ref()
 
@@ -472,23 +456,6 @@ defmodule Arbor.RPC.Subprocess.Guardian do
     Process.cancel_timer(timer)
     %{state | completion_timer: nil}
   end
-
-  defp extend_drain(%{vendor_status: status, terminal_sent: false} = state, tell_helper?)
-       when not is_nil(status) do
-    state = state |> cancel_completion() |> arm_completion()
-    interval = max(div(state.limits.closed_retention, 4), 1)
-
-    # A credit extends the helper's retention by itself; other progress is
-    # reported with a heartbeat, at most a few times per retention period.
-    if tell_helper? and (state.progress_at == nil or now() - state.progress_at >= interval) do
-      command(state, :heartbeat)
-      %{state | progress_at: now()}
-    else
-      state
-    end
-  end
-
-  defp extend_drain(state, _tell_helper?), do: state
 
   # One entry per command type bounds the list; a newer command replaces an
   # older one of its type, and a prompt close replaces an orderly one.

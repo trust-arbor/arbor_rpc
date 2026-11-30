@@ -64,6 +64,7 @@ defmodule Arbor.RPC.Subprocess.Actor do
          closed: nil,
          closed_timer: nil,
          held: nil,
+         exited: false,
          terminal_sent: false,
          cleanup_result: :ok
        }}
@@ -325,6 +326,14 @@ defmodule Arbor.RPC.Subprocess.Actor do
     end
   end
 
+  # The child has exited, so only what its pipe already holds is still to
+  # come. `settle/1` takes up anything held under the wider post-exit limits.
+  def handle_info(
+        {:arbor_rpc_native, guardian, generation, :vendor_exited},
+        %{guardian: guardian, generation: generation} = state
+      ),
+      do: noreply(%{state | exited: true})
+
   def handle_info(
         {:arbor_rpc_native, guardian, generation, {:closed, reason}},
         %{guardian: guardian, generation: generation} = state
@@ -345,7 +354,7 @@ defmodule Arbor.RPC.Subprocess.Actor do
     {:stop, :normal, reply_all_waiters(state, result)}
   end
 
-  # A limit that a reader's progress has since replaced.
+  # A closed-retention limit that a later frame taken has since replaced.
   def handle_info({:closed_timeout, _ref}, state), do: {:noreply, state}
 
   def handle_info({:DOWN, monitor, :process, _pid, _reason}, %{owner_monitor: monitor} = state) do
@@ -421,15 +430,17 @@ defmodule Arbor.RPC.Subprocess.Actor do
   defp enqueue(frame, {state, framed}) do
     bytes = byte_size(frame)
 
+    {frame_limit, byte_limit} = queue_limits(state)
+
     cond do
-      state.count + 1 > state.limits.max_queue_frames ->
+      state.count + 1 > frame_limit ->
         {:error, :queue_full}
 
       # A frame that could never fit is a configuration error, not pressure.
-      state.bytes + bytes > state.limits.max_queue_bytes and state.count == 0 ->
+      state.bytes + bytes > byte_limit and state.count == 0 ->
         {:error, :queue_byte_limit}
 
-      state.bytes + bytes > state.limits.max_queue_bytes ->
+      state.bytes + bytes > byte_limit ->
         {:error, :queue_full}
 
       true ->
@@ -443,6 +454,21 @@ defmodule Arbor.RPC.Subprocess.Actor do
     end
   end
 
+  # Holding output back only works while the child can wait on its pipe. Once
+  # it has exited, the helper keeps the pipe for `closed_retention` and no
+  # longer, so its remaining output is taken in without waiting for readers.
+  # That output is at most what a pipe holds; the allowance covers a 1 MiB
+  # pipe, and past it the queue holds back again so memory stays bounded.
+  @exit_allowance_frames 65_536
+  @exit_allowance_bytes 1_048_576
+
+  defp queue_limits(%{exited: true, limits: limits}),
+    do:
+      {limits.max_queue_frames + @exit_allowance_frames,
+       limits.max_queue_bytes + @exit_allowance_bytes}
+
+  defp queue_limits(%{limits: limits}), do: {limits.max_queue_frames, limits.max_queue_bytes}
+
   # Delivers what is queued, then frames held bytes into the room that made,
   # until nothing more moves.
   defp settle(state) do
@@ -452,14 +478,7 @@ defmodule Arbor.RPC.Subprocess.Actor do
       %{held: {sequence, data}, closed: nil, terminal_sent: false} ->
         resumed = admit(state, sequence, data)
 
-        if resumed.held == state.held do
-          resumed
-        else
-          # Tells the Guardian a reader is still collecting this output, so
-          # an exited child's remaining bytes are not given up as abandoned.
-          Guardian.progress(state.guardian, state.generation)
-          settle(resumed)
-        end
+        if resumed.held == state.held, do: resumed, else: settle(resumed)
 
       _ ->
         state

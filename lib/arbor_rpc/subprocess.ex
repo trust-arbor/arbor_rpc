@@ -16,9 +16,12 @@ defmodule Arbor.RPC.Subprocess do
   native credit is not returned, and the child blocks on its output pipe until
   readers make room, so a burst larger than the queue is delivered complete. A
   reader that stops reading therefore stalls the child; bound that with the
-  application's own timeouts. After the child exits, its remaining output is
-  kept while a reader keeps taking it and given up once the reader has been
-  idle for `:closed_retention`. An oversized frame or input chunk, or a frame
+  application's own timeouts. The limits are hard caps only while the child runs:
+  once it has exited, its remaining output is queued without waiting for
+  readers, up to a fixed 65,536 frames and 1 MiB beyond the limits, because the
+  helper keeps an exited child's pipe only for `:closed_retention`. Output
+  past that allowance is held back again and dropped with
+  `{:final_output_unconfirmed, status}` if unread when the retention ends. An oversized frame or input chunk, or a frame
   larger than `:max_queue_bytes`, closes the child with an explicit error. One
   native raw-data credit bounds data delivered to the actor before framed
   admission; terminal/control packets have separately reserved capacity.

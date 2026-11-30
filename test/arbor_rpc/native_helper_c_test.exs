@@ -49,7 +49,9 @@ defmodule Arbor.RPC.NativeHelperCTest do
 
     {output, status} =
       System.cmd("python3", ["-B", Path.join(@native, "fuzz_native_protocol.py")],
-        env: [{"ARBOR_RPC_HELPER", helper}],
+        # Leak detection needs ptrace, which some CI containers deny, and a
+        # helper that is exiting has nothing left to leak.
+        env: [{"ARBOR_RPC_HELPER", helper}, {"ASAN_OPTIONS", "detect_leaks=0"}],
         stderr_to_stdout: true
       )
 

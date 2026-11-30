@@ -17,13 +17,19 @@
   `Subprocess.capture/2` with a small `:max_queue_frames` succeeds instead of
   failing. A consumer that stops reading now stalls the child instead of
   failing it, so rely on your protocol's request timeouts to notice.
-- **Behaviour change:** an exited child's remaining output is kept for as long
-  as a reader keeps collecting it. The limits that end a drain
-  (`:closed_retention`, and the helper's and the receipt's retention) ran from
-  the child's exit; each frame taken or acknowledged now restarts them, so
-  they end only a drain whose reader has been idle that long. With output
-  held outside a full queue, an idle reader gets
-  `{:final_output_unconfirmed, status}` as before.
+- **Behaviour change:** `:max_queue_frames` and `:max_queue_bytes` are hard
+  caps only while the child is running. A child that has exited cannot be held
+  back, and the helper keeps its pipe only for `:closed_retention`, so its
+  remaining output is queued without waiting for readers, up to a fixed,
+  non-configurable allowance of 65,536 frames and 1 MiB beyond the limits
+  (enough for a pipe of up to 1 MiB). Output past the allowance, in practice a
+  descendant that outlives the child and keeps writing, is held back again and
+  dropped with `{:final_output_unconfirmed, status}` if unread when the
+  retention ends.
+- **Behaviour change:** frames already queued when a stream closes are kept
+  while a reader keeps taking them. `{:drain_timeout, reason}` is reported
+  once the reader has been idle for `:closed_retention`, not that long after
+  the close.
 - Performance: concurrent `Subprocess.write/2` callers no longer contend on one
   shared ETS row. Each pending write is its own row, and the pending count and
   bytes are those rows, so a caller killed at any point cannot leak credit. A

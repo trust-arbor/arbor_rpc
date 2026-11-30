@@ -177,12 +177,21 @@ of failing it; use your protocol's request timeouts to notice. Oversized frames
 and input chunks, and a frame larger than `:max_queue_bytes`, retain their
 explicit errors and accepted prefix frames.
 
-Once a child has exited, its remaining output stays collectible for as long as
-a reader keeps taking it. A drain expires only when the reader has been idle
-for `:closed_retention` (5 seconds): queued frames then report
-`{:drain_timeout, reason}`, and output still held outside a full queue reports
-`{:final_output_unconfirmed, status}`. Before `1.0.0-rc.5` these limits ran
-from the child's exit, whether or not a reader was still collecting.
+The queue limits are hard caps only while the child is running. A child that
+has exited cannot wait on its pipe, and the helper keeps that pipe for
+`:closed_retention` (5 seconds) and no longer. So once the child exits, its
+remaining output is taken into the queue without waiting for readers, up to a
+fixed allowance of 65,536 frames and 1 MiB beyond `:max_queue_frames` and
+`:max_queue_bytes`. The allowance is not configurable; it covers what a pipe
+of up to 1 MiB can hold. Output beyond it (in practice a descendant that
+outlives the child and keeps writing) is held back again, and whatever has
+not been read when `:closed_retention` ends is dropped with
+`{:final_output_unconfirmed, status}`.
+
+Frames already queued when the stream closes stay collectible while a reader
+keeps taking them. That drain expires, with `{:drain_timeout, reason}`, only
+when the reader has been idle for `:closed_retention`; before `1.0.0-rc.5` it
+expired that long after the close whether or not a reader was collecting.
 
 Supported writes reserve aggregate count/byte credit before owner retention or
 mailbox entry. Defaults are `max_pending_writes: 64` and
@@ -191,9 +200,8 @@ mailbox entry. Defaults are `max_pending_writes: 64` and
 size check; small subbinaries cannot retain large backing binaries in the
 ledger. A coalesced payload-free wake and one maintenance timer replace
 per-caller payload messages. Busy capacity returns `{:error, :backpressure}`,
-as can two callers racing for the last credit. The Actor's immutable configuration also applies to
-`Subprocess.call(handle, {:write, data}, timeout)`; forged facade limits cannot
-raise it. Arbitrary raw same-VM sends/private Actor calls remain outside this
+as can two callers racing for the last credit. The Actor's immutable configuration is what applies; forged facade limits
+cannot raise it. Arbitrary raw same-VM sends/private Actor calls remain outside this
 supported mailbox boundary.
 
 Normal writes use one original `cleanup_timeout + 1000` ms call cutoff through

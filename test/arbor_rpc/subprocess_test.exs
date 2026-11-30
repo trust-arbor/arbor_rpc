@@ -192,13 +192,16 @@ defmodule Arbor.RPC.SubprocessTest do
   end
 
   test "a full queue holds the child back and delivers every frame in order" do
-    handle = shell("printf 'a\\nb\\nc\\n'; exit 7", max_queue_frames: 2)
+    # The child stays alive until told to exit, so the queue limit applies.
+    handle = shell("printf 'a\\nb\\nc\\n'; read go; exit 7", max_queue_frames: 2)
     eventually(fn -> Subprocess.stats!(handle).frames == 2 end)
+    Process.sleep(30)
     # The third frame waits outside the queue; nothing is closed or dropped.
-    refute Subprocess.stats!(handle).closed
+    assert %{frames: 2, closed: false} = Subprocess.stats!(handle)
     assert {:ok, "a"} = FramedStream.next(handle, 500)
     assert {:ok, "b"} = FramedStream.next(handle, 500)
     assert {:ok, "c"} = FramedStream.next(handle, 500)
+    assert :ok = Subprocess.write(handle, "go\n")
     assert {:closed, {:exit_status, 7}, ""} = FramedStream.next(handle, 1000)
 
     handle = shell("printf 'ab\\ncd\\n'; sleep 1", max_queue_bytes: 3)
@@ -210,7 +213,7 @@ defmodule Arbor.RPC.SubprocessTest do
 
   test "a burst far past the queue limits reaches a subscriber complete and in order" do
     lines = 5_000
-    handle = shell("seq 1 #{lines}; exit 3", max_queue_frames: 16)
+    handle = shell("seq 1 #{lines}; read go; exit 3", max_queue_frames: 16)
     generation = Subprocess.identity(handle)
     assert :ok = FramedStream.subscribe(handle, self(), window: 1)
 
@@ -221,28 +224,24 @@ defmodule Arbor.RPC.SubprocessTest do
       assert :ok = FramedStream.ack(handle, token)
     end
 
+    assert :ok = Subprocess.write(handle, "go\n")
     assert_receive {:arbor_rpc, ^generation, {:closed, {:exit_status, 3}, ""}}, 5_000
   end
 
-  # The child has exited and its output fits its pipe, so nothing but the
-  # reader's own progress keeps the stream open. A reader slower than
-  # `closed_retention` in total, but never idle that long, loses nothing.
-  test "a slow reader collects an exited child's held output and its status" do
+  # Once the child has exited nothing holds its remaining output back, so it
+  # is all queued at once and the stream closes. A reader slower in total than
+  # `closed_retention`, but never idle that long, still collects every frame.
+  test "a slow reader collects an exited child's output and its status" do
     for mode <- [:pull, :push] do
-      handle =
-        shell("seq 1 60; exit 9",
-          max_queue_frames: 2,
-          closed_retention: 300,
-          receipt_retention: 300
-        )
-
+      handle = shell("seq 1 60; exit 9", max_queue_frames: 2, closed_retention: 500)
       generation = Subprocess.identity(handle)
       if mode == :push, do: assert(:ok = FramedStream.subscribe(handle, self(), window: 1))
+      eventually(fn -> Subprocess.stats!(handle).closed end)
 
       for number <- 1..60 do
         expected = Integer.to_string(number)
-        # 60 frames at 25 ms each take five times the retention.
-        Process.sleep(25)
+        # 60 frames at 20 ms each take more than twice the retention.
+        Process.sleep(20)
 
         case mode do
           :pull ->
@@ -261,12 +260,25 @@ defmodule Arbor.RPC.SubprocessTest do
     end
   end
 
-  test "an idle reader's held output expires after the closed retention" do
-    handle = shell("seq 1 6; exit 9", max_queue_frames: 2, closed_retention: 200)
+  # A descendant that outlives the child and keeps writing is not the child's
+  # remaining output. Past the post-exit allowance the queue holds back again,
+  # and the fixed retention ends the stream as unconfirmed.
+  test "output from a descendant that outlives the child stays bounded" do
+    handle =
+      shell("(yes hi | head -n 300000) & exit 0", max_queue_frames: 4, closed_retention: 300)
+
     eventually(fn -> Subprocess.stats!(handle).closed end, 300)
-    assert {:ok, "1"} = FramedStream.next(handle, 500)
-    assert {:ok, "2"} = FramedStream.next(handle, 500)
-    assert {:closed, {:final_output_unconfirmed, 9}, ""} = FramedStream.next(handle, 500)
+    assert Subprocess.stats!(handle).frames <= 4 + 65_536
+
+    {frames, closed} =
+      Stream.repeatedly(fn -> FramedStream.next(handle, 1_000) end)
+      |> Enum.reduce_while(0, fn
+        {:ok, "hi"}, count -> {:cont, count + 1}
+        other, count -> {:halt, {count, other}}
+      end)
+
+    assert frames in 1..(4 + 65_536)
+    assert {:closed, {:final_output_unconfirmed, 0}, ""} = closed
   end
 
   test "a frame larger than the whole queue is an explicit error" do
