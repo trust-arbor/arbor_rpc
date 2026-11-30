@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 1.0.0-rc.5 — 2026-11-29
+
+- Fix: a child is no longer closed when a control command meets a busy helper
+  Port. While a large write was still draining into the helper, the guardian's
+  once-a-second heartbeat (and an output credit or a close sent at that moment)
+  was refused with `:backpressure`, which the guardian treated as a lost
+  helper: the stream closed with
+  `{:cleanup_failed, :helper_failure, {:error, :backpressure}}` and the cleanup
+  receipt was unconfirmed. Sustained writes of 1 MiB, the default
+  `:max_write_bytes`, closed the child within about a second. The command is
+  now kept and retried when the write is acknowledged and every 25 ms. A
+  helper that refuses commands for 5 seconds, its owner lease, is still failed
+  with `:backpressure`.
+
 ## 1.0.0-rc.4 — 2026-10-31
 
 - Refresh the coordinated release candidate for ArborMCP 2.0.0-rc.7 and ArborACP/adapters 1.0.0-rc.5. JSON-RPC, framing, native subprocess behavior and dependencies are unchanged from 1.0.0-rc.3.

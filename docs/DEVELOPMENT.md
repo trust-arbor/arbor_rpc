@@ -88,9 +88,9 @@ publishable manifest with local dependency overrides unset:
 mkdir archive-consumer-input
 MIX_ENV=prod mix deps.get --only prod
 MIX_ENV=prod mix hex.build \
-  --output archive-consumer-input/arbor_rpc-1.0.0-rc.4.tar
+  --output archive-consumer-input/arbor_rpc-1.0.0-rc.5.tar
 python3 scripts/check_archive_consumer.py archive-consumer-input \
-  --expected-version 1.0.0-rc.4 \
+  --expected-version 1.0.0-rc.5 \
   --report _verification/rpc-archive-consumer.json
 ```
 
@@ -118,7 +118,7 @@ RC, publish RPC before the dependent protocol packages. Version/tag/archive
 identity and actual registry installation must agree; archive checks perform
 no publication or tagging.
 
-RC4 uses the prospective owning `v1.0.0-rc.4` tag. Stable qualification, including the
+RC5 uses the prospective owning `v1.0.0-rc.5` tag. Stable qualification, including the
 accepted continuous 48-hour gate, remains incomplete and no soak is active.
 Keep that status separate from successful local tests, short rehearsals and
 CI runs. Public defaults and finite resource/cleanup guarantees remain part of
