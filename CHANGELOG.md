@@ -4,17 +4,17 @@
 
 ## 1.0.0-rc.5 — 2026-11-29
 
-- Fix: a child is no longer closed when a control command meets a busy helper
-  Port. While a large write was still draining into the helper, the guardian's
-  once-a-second heartbeat (and an output credit or a close sent at that moment)
-  was refused with `:backpressure`, which the guardian treated as a lost
-  helper: the stream closed with
+- Fix: a child is no longer closed when the guardian's heartbeat meets a busy
+  helper Port. While a large write was still draining into the helper, the
+  once-a-second heartbeat was refused with `:backpressure`, which the guardian
+  treated as a lost helper: the stream closed with
   `{:cleanup_failed, :helper_failure, {:error, :backpressure}}` and the cleanup
   receipt was unconfirmed. Sustained writes of 1 MiB, the default
-  `:max_write_bytes`, closed the child within about a second. The command is
-  now kept and retried when the write is acknowledged and every 25 ms. A
-  helper that refuses commands for 5 seconds, its owner lease, is still failed
-  with `:backpressure`.
+  `:max_write_bytes`, closed the child within about a second. A refused
+  heartbeat is now kept and retried when the write is acknowledged and every
+  25 ms. As a precaution, output credit and close commands are retried the
+  same way; no failure of those was reproduced. A helper that refuses commands
+  for 5 seconds, its owner lease, is still failed with `:backpressure`.
 
 ## 1.0.0-rc.4 — 2026-10-31
 
