@@ -1,5 +1,11 @@
 defmodule Arbor.RPC.LogSummary do
-  @moduledoc "Shared LogSummary mechanics."
+  @moduledoc """
+  Describes a term for a log line without including its contents.
+
+  `describe/1` gives the term's shape and size. `fingerprint/1` gives a short
+  hash for correlating two log lines about the same value; it is not a secret
+  and should not be applied to low-entropy credentials.
+  """
 
   @spec describe(term()) :: String.t()
   def describe(%_{} = struct), do: "struct(#{inspect(struct.__struct__)})"

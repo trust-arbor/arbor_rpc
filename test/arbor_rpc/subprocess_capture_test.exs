@@ -159,14 +159,14 @@ defmodule Arbor.RPC.SubprocessCaptureTest do
              Subprocess.capture(["fixture"], cd: directory, env: %{"PATH" => false})
   end
 
-  test "counts LF across separate chunks and distinguishes frame-count pressure" do
+  test "counts LF across separate chunks; a small frame queue only slows capture" do
     assert {:error, :output_too_large} =
              Subprocess.capture(
                ["/bin/sh", "-c", "printf 'ab\\n'; sleep 0.02; printf '\\n'"],
                max_output_bytes: 3
              )
 
-    assert {:error, :queue_frame_limit} =
+    assert {:ok, "a\nb\n", 0} =
              Subprocess.capture(["/usr/bin/printf", "a\nb\n"],
                max_output_bytes: 10,
                max_queue_frames: 1

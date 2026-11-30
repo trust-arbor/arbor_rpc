@@ -14,7 +14,7 @@ explains their limits.
 
 | Symptom | Check |
 |---|---|
-| Hex cannot resolve `1.0.0-rc.4` | Use the explicit `1.0.0-rc.4` prerelease requirement; a stable-only constraint does not select it. Check the lockfile and Hex connectivity. The original 2.0.0-rc.1 is retired. |
+| Hex cannot resolve `1.0.0-rc.5` | Use the explicit `1.0.0-rc.5` prerelease requirement; a stable-only constraint does not select it. Check the lockfile and Hex connectivity. The original 2.0.0-rc.1 is retired. |
 | Build warns that the native subprocess helper was not built | No C17 compiler was found, or it failed (the warning includes its output). Install one on macOS/Darwin or Linux, or set `CC` to one executable such as `cc` or `/path/to/clang` (not a shell command or a flags list), then run `mix deps.compile arbor_rpc --force`. If you never open subprocesses, set `ARBOR_RPC_NATIVE=skip` to silence it. |
 | Build fails with "required but was not built" | `ARBOR_RPC_NATIVE=required` or `config :arbor_rpc, native_helper: :required` is set and no working compiler was found. Keep the compiler output and target OS/architecture. Build source for the deployment target. |
 | `:native_helper_unavailable` | `Arbor.RPC.Subprocess.available?/0` returns `false`. Check the build log for the warning above, and verify the installed `priv/native/arbor_rpc_subprocess` (under `_build/<env>/lib/arbor_rpc/`) was included in the release. A source tar deliberately contains no prebuilt helper. |
@@ -48,10 +48,11 @@ have identical lookup behavior. Avoid logging secrets or whole environments.
 |---|---|
 | `:invalid_owner` | The lifetime owner must be a live local PID. Capture a persistent owner before opening from a temporary Task. |
 | `:invalid_iodata` / `:write_too_large` | Use valid iodata within `max_write_bytes`; invalid input is rejected before native submission. |
-| `:backpressure` | Write count/byte capacity, finite admission contention or the native queue prevented admission. Keep the producer queue bounded; do not turn this into an unbounded retry loop. |
+| `:backpressure` | Write count/byte capacity, two callers racing for the last credit, or the native queue prevented admission. Keep the producer queue bounded; do not turn this into an unbounded retry loop. |
 | `:timeout` | The original write/read/capture cutoff elapsed. A write timeout does not establish that a started physical write was cancelled. Retain the outcome and follow your protocol's recovery policy. |
 | `{:closed, reason, remainder}` | The output stream terminated after its admitted frames. Decide whether the unfinished bytes form a valid final protocol message. |
-| `:frame_too_large`, `:queue_frame_limit`, `:queue_byte_limit`, `:input_chunk_too_large`, `:mailbox_pressure` | A configured output bound was reached. Consume promptly and acknowledge after processing; investigate the producer and configured workload before changing limits. |
+| `:frame_too_large`, `:queue_byte_limit`, `:input_chunk_too_large`, `:mailbox_pressure` | A configured output bound was reached: one frame exceeded `:max_frame_bytes` or the whole `:max_queue_bytes`, or the Actor's mailbox filled. A full frame queue is not an error; it holds the child back until frames are read. Investigate the producer and configured workload before changing limits. |
+| A child stops producing output | A consumer that stops reading or acknowledging holds the child back once the frame queue is full. Check that the reader is running and acknowledges each frame after processing it. |
 | `:output_too_large` from capture | Total captured bytes exceeded its cap. Capture reports failure instead of a successful truncated result. |
 | `:subscribed` / `:readers_waiting` | Pull readers and a push subscriber cannot share the same child simultaneously. Choose one delivery mode. |
 | `:not_consumer` / `:invalid_ack` | Only the registered subscriber may acknowledge a current token, once. Match the child generation and retain the token until processing finishes. |

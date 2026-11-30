@@ -88,9 +88,9 @@ publishable manifest with local dependency overrides unset:
 mkdir archive-consumer-input
 MIX_ENV=prod mix deps.get --only prod
 MIX_ENV=prod mix hex.build \
-  --output archive-consumer-input/arbor_rpc-1.0.0-rc.4.tar
+  --output archive-consumer-input/arbor_rpc-1.0.0-rc.5.tar
 python3 scripts/check_archive_consumer.py archive-consumer-input \
-  --expected-version 1.0.0-rc.4 \
+  --expected-version 1.0.0-rc.5 \
   --report _verification/rpc-archive-consumer.json
 ```
 
@@ -110,6 +110,36 @@ installed/release verdict. Local offline checks may explicitly select independen
 external sources through `ARCHIVE_CONSUMER_EXTERNAL_DEPS`; record that choice
 and also qualify normal Hex resolution before publication.
 
+## Fuzzing and benchmarks
+
+The suite fuzzes the native helper on every run: it builds
+`c_src/subprocess_helper.c` with the address and undefined-behaviour
+sanitizers (falling back to the installed helper where the compiler has none)
+and sends it 150 seeded cases of valid, malformed, stale and truncated owner
+commands. Each case checks that every packet the helper emits is well formed,
+that raw child data never exceeds the credit granted, that the helper exits
+within its budgets without a crash or sanitizer report, and that its child is
+gone. Widen a run before a release, and replay a failure with the seed and
+case it prints:
+
+```sh
+cc -std=c17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+  c_src/subprocess_helper.c -o /tmp/arbor_rpc_helper_sanitized
+ARBOR_RPC_HELPER=/tmp/arbor_rpc_helper_sanitized ARBOR_RPC_FUZZ_CASES=5000 \
+  ARBOR_RPC_FUZZ_SEED=7 python3 -B test/support/native/fuzz_native_protocol.py
+```
+
+`test/arbor_rpc/fuzz_test.exs` does the same for the Elixir parsers that read
+bytes an owner does not control: helper packets, child output frames and
+JSON-RPC messages.
+
+`test/arbor_rpc/subprocess_performance_test.exs` holds order-of-magnitude
+guards that fail only on a structural regression. They are wall-clock bounds,
+so they are excluded from the default run and do not gate CI: run
+`mix test --only performance` on an idle machine before a release. For numbers, run
+`mix run scripts/bench_subprocess.exs` on an idle machine and compare runs on
+that machine only.
+
 ## Release boundaries
 
 RPC owns its literal version, changelog, source archive and root `v<version>`
@@ -118,7 +148,7 @@ RC, publish RPC before the dependent protocol packages. Version/tag/archive
 identity and actual registry installation must agree; archive checks perform
 no publication or tagging.
 
-RC4 uses the prospective owning `v1.0.0-rc.4` tag. Stable qualification, including the
+RC5 uses the prospective owning `v1.0.0-rc.5` tag. Stable qualification, including the
 accepted continuous 48-hour gate, remains incomplete and no soak is active.
 Keep that status separate from successful local tests, short rehearsals and
 CI runs. Public defaults and finite resource/cleanup guarantees remain part of

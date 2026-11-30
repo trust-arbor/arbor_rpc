@@ -62,6 +62,9 @@ defmodule Arbor.RPC.Subprocess.Actor do
          consumer_monitor: nil,
          window: 0,
          closed: nil,
+         closed_timer: nil,
+         held: nil,
+         exited: false,
          terminal_sent: false,
          cleanup_result: :ok
        }}
@@ -218,8 +221,19 @@ defmodule Arbor.RPC.Subprocess.Actor do
       not :queue.is_empty(state.queue) ->
         {{:value, {frame, _received_at}}, queue} = :queue.out(state.queue)
 
-        {:reply, {:ok, frame},
-         %{state | queue: queue, count: state.count - 1, bytes: state.bytes - byte_size(frame)}}
+        # Answered before held output is taken up: that can close the child,
+        # which waits on cleanup, and a reader with a short timeout would lose
+        # the frame already taken from the queue.
+        GenServer.reply(from, {:ok, frame})
+
+        noreply(
+          drained(%{
+            state
+            | queue: queue,
+              count: state.count - 1,
+              bytes: state.bytes - byte_size(frame)
+          })
+        )
 
       state.waiter_count >= state.limits.max_waiters ->
         {:reply, {:error, :waiter_limit}, state}
@@ -282,18 +296,18 @@ defmodule Arbor.RPC.Subprocess.Actor do
       true ->
         {bytes, inflight} = Map.pop(state.inflight, token)
         state = %{state | inflight: inflight, count: state.count - 1, bytes: state.bytes - bytes}
-        reply(:ok, state)
+        reply(:ok, drained(state))
     end
   end
 
   @impl true
   def handle_info(:drain_writes, state) do
-    drain_writes(state)
+    continue_drain(drain_writes(state))
     noreply(state)
   end
 
   def handle_info(:maintain_writes, state) do
-    drain_writes(state, false)
+    continue_drain(drain_writes(state, false))
     Process.send_after(self(), :maintain_writes, 25)
     noreply(state)
   end
@@ -304,25 +318,25 @@ defmodule Arbor.RPC.Subprocess.Actor do
       ) do
     {:message_queue_len, mailbox} = Process.info(self(), :message_queue_len)
 
-    result =
-      cond do
-        mailbox > state.limits.max_mailbox_messages -> {:error, :mailbox_pressure}
-        byte_size(data) > state.limits.max_input_chunk_bytes -> {:error, :input_chunk_too_large}
-        true -> Framing.reduce(state.decoder, data, state, &enqueue/2)
-      end
+    cond do
+      mailbox > state.limits.max_mailbox_messages ->
+        noreply(close(state, :mailbox_pressure, :failure))
 
-    case result do
-      {:ok, state, decoder} ->
-        Guardian.ack(state.guardian, state.generation, sequence)
-        noreply(%{state | decoder: decoder})
+      byte_size(data) > state.limits.max_input_chunk_bytes ->
+        noreply(close(state, :input_chunk_too_large, :failure))
 
-      {:error, reason, state, decoder} ->
-        noreply(%{state | decoder: decoder} |> close(reason, :failure))
-
-      {:error, reason} ->
-        noreply(close(state, reason, :failure))
+      true ->
+        noreply(admit(state, sequence, data))
     end
   end
+
+  # The child has exited, so only what its pipe already holds is still to
+  # come. `settle/1` takes up anything held under the wider post-exit limits.
+  def handle_info(
+        {:arbor_rpc_native, guardian, generation, :vendor_exited},
+        %{guardian: guardian, generation: generation} = state
+      ),
+      do: noreply(%{state | exited: true})
 
   def handle_info(
         {:arbor_rpc_native, guardian, generation, {:closed, reason}},
@@ -337,12 +351,15 @@ defmodule Arbor.RPC.Subprocess.Actor do
     noreply(remove_waiters(state, &(&1.token == token), {:error, :timeout}))
   end
 
-  def handle_info(:closed_timeout, state) do
+  def handle_info({:closed_timeout, ref}, %{closed_timer: {ref, _timer}} = state) do
     reason = if state.count > 0, do: {:drain_timeout, state.closed}, else: state.closed
     state = %{state | closed: reason} |> terminal_now()
     result = {:closed, reason, Framing.remainder(state.decoder)}
     {:stop, :normal, reply_all_waiters(state, result)}
   end
+
+  # A closed-retention limit that a later frame taken has since replaced.
+  def handle_info({:closed_timeout, _ref}, state), do: {:noreply, state}
 
   def handle_info({:DOWN, monitor, :process, _pid, _reason}, %{owner_monitor: monitor} = state) do
     state = state |> close(:owner_down) |> terminal_now()
@@ -380,30 +397,98 @@ defmodule Arbor.RPC.Subprocess.Actor do
     )
   end
 
+  # A drain is bounded so output keeps flowing; the rest of a backlog is taken
+  # up after the messages already waiting.
+  defp continue_drain(:more), do: send(self(), :drain_writes)
+  defp continue_drain(_done), do: :ok
+
   defp validate_write(data, limit) do
     if :erlang.iolist_size(data) <= limit, do: :ok, else: {:error, :write_too_large}
   catch
     :error, :badarg -> {:error, :invalid_iodata}
   end
 
-  defp enqueue(frame, state) do
+  # Frames a chunk's bytes into the queue. When the queue is full the rest of
+  # the chunk is held and its native credit is not returned, so the helper stops
+  # reading the child and the child waits on its pipe. `resume/1` takes the
+  # held bytes up again as readers make room. Held bytes are at most one chunk.
+  defp admit(state, sequence, data) do
+    carried = byte_size(Framing.remainder(state.decoder))
+
+    case Framing.reduce(state.decoder, data, {state, 0}, &enqueue/2) do
+      {:ok, {state, _framed}, decoder} ->
+        Guardian.ack(state.guardian, state.generation, sequence)
+        %{state | decoder: decoder, held: nil}
+
+      {:error, :queue_full, {state, framed}, decoder} ->
+        # The first frame taken included the bytes carried from earlier chunks.
+        used = max(framed - carried, 0)
+        rest = binary_part(data, used, byte_size(data) - used)
+        %{state | decoder: decoder, held: {sequence, rest}}
+
+      {:error, reason, {state, _framed}, decoder} ->
+        close(%{state | decoder: decoder}, reason, :failure)
+    end
+  end
+
+  defp enqueue(frame, {state, framed}) do
     bytes = byte_size(frame)
 
-    cond do
-      state.count + 1 > state.limits.max_queue_frames ->
-        {:error, :queue_frame_limit}
+    {frame_limit, byte_limit} = queue_limits(state)
 
-      state.bytes + bytes > state.limits.max_queue_bytes ->
+    cond do
+      # A frame the configured queue could never hold is a configuration
+      # error, not pressure, whether or not the child has exited.
+      bytes > state.limits.max_queue_bytes ->
         {:error, :queue_byte_limit}
+
+      state.count + 1 > frame_limit ->
+        {:error, :queue_full}
+
+      state.bytes + bytes > byte_limit ->
+        {:error, :queue_full}
 
       true ->
         {:ok,
-         %{
-           state
-           | queue: :queue.in({frame, now()}, state.queue),
-             count: state.count + 1,
-             bytes: state.bytes + bytes
-         }}
+         {%{
+            state
+            | queue: :queue.in({frame, now()}, state.queue),
+              count: state.count + 1,
+              bytes: state.bytes + bytes
+          }, framed + bytes + 1}}
+    end
+  end
+
+  # Holding output back only works while the child can wait on its pipe. Once
+  # it has exited, the helper keeps the pipe for `closed_retention` and no
+  # longer, so its remaining output is taken in without waiting for readers.
+  # That output is what the pipe holds plus the chunk in flight. The frame
+  # allowance covers the default 64 KiB pipe and a 16 KiB chunk even when
+  # every byte is an empty line; a larger pipe of very short lines can exceed
+  # it. Past the allowance the queue holds back again, so memory stays bounded.
+  @exit_allowance_frames 131_072
+  @exit_allowance_bytes 1_048_576
+
+  defp queue_limits(%{exited: true, limits: limits}),
+    do:
+      {limits.max_queue_frames + @exit_allowance_frames,
+       limits.max_queue_bytes + @exit_allowance_bytes}
+
+  defp queue_limits(%{limits: limits}), do: {limits.max_queue_frames, limits.max_queue_bytes}
+
+  # Delivers what is queued, then frames held bytes into the room that made,
+  # until nothing more moves.
+  defp settle(state) do
+    state = deliver(state)
+
+    case state do
+      %{held: {sequence, data}, closed: nil, terminal_sent: false} ->
+        resumed = admit(state, sequence, data)
+
+        if resumed.held == state.held, do: resumed, else: settle(resumed)
+
+      _ ->
+        state
     end
   end
 
@@ -450,14 +535,16 @@ defmodule Arbor.RPC.Subprocess.Actor do
       {{:value, {frame, _received_at}}, queue} ->
         release(waiter, {:ok, frame})
 
-        deliver(%{
-          state
-          | queue: queue,
-            count: state.count - 1,
-            bytes: state.bytes - byte_size(frame),
-            waiters: waiters,
-            waiter_count: state.waiter_count - 1
-        })
+        deliver(
+          drained(%{
+            state
+            | queue: queue,
+              count: state.count - 1,
+              bytes: state.bytes - byte_size(frame),
+              waiters: waiters,
+              waiter_count: state.waiter_count - 1
+          })
+        )
 
       {:empty, _queue} when state.closed != nil ->
         result = {:closed, state.closed, Framing.remainder(state.decoder)}
@@ -486,12 +573,12 @@ defmodule Arbor.RPC.Subprocess.Actor do
   end
 
   defp reply(result, state) do
-    state = deliver(state)
+    state = settle(state)
     if state.terminal_sent, do: {:stop, :normal, result, state}, else: {:reply, result, state}
   end
 
   defp noreply(state) do
-    state = deliver(state)
+    state = settle(state)
     if state.terminal_sent, do: {:stop, :normal, state}, else: {:noreply, state}
   end
 
@@ -519,9 +606,24 @@ defmodule Arbor.RPC.Subprocess.Actor do
     timeout = state.limits.cleanup_timeout + 200
     result = Guardian.close(state.guardian, state.generation, timeout, mode)
     reason = if result == :ok, do: reason, else: {:cleanup_failed, reason, result}
-    Process.send_after(self(), :closed_timeout, state.limits.closed_retention)
-    %{state | closed: reason, cleanup_result: result}
+    # A closed stream takes no more input; bytes still held are not delivered.
+    arm_closed(%{state | closed: reason, cleanup_result: result, held: nil})
   end
+
+  # Frames admitted before the close are kept until the reader has been idle
+  # for `closed_retention`; each frame it takes restarts that limit.
+  defp arm_closed(state) do
+    ref = make_ref()
+    timer = Process.send_after(self(), {:closed_timeout, ref}, state.limits.closed_retention)
+    %{state | closed_timer: {ref, timer}}
+  end
+
+  defp drained(%{closed_timer: {_ref, timer}} = state) do
+    Process.cancel_timer(timer)
+    arm_closed(state)
+  end
+
+  defp drained(state), do: state
 
   defp terminal_now(%{consumer: consumer, terminal_sent: false} = state)
        when consumer != nil do

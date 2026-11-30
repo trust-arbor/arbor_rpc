@@ -16,8 +16,9 @@ defmodule Arbor.RPC.FramedStream do
   `{:arbor_rpc, generation, {:closed, reason, remainder}}`
   event reports termination and the unfinished frame's original bytes. EOF is
   protocol neutral: the caller decides whether that remainder is a valid final
-  message. Explicit close or owner death aborts the drain; a finite closed
-  retention lease reports `:drain_timeout` for an abandoned drain. A subscriber's
+  message. Explicit close or owner death aborts the drain. A reader that is
+  idle for the closed retention abandons it, which reports `:drain_timeout`;
+  each frame taken or acknowledged restarts that limit. A subscriber's
   death closes the child rather than continuing delivery into a dead mailbox.
   """
 

@@ -13,7 +13,7 @@ MCP consume it as an independent dependency. The extraction preserved 18 RPC
 commits; `SOURCE_SNAPSHOT` records its ACP source revision and identical initial
 subtree. Repository integration changes do not replace that source lineage.
 
-Version `1.0.0-rc.4` is the release candidate for downstream migration testing, with a
+Version `1.0.0-rc.5` is the release candidate for downstream migration testing, with a
 source-built native subprocess backend. The original `2.0.0-rc.1` is retired;
 its archive and tag remain available. Stable promotion requires the remaining
 qualification and continuous 48-hour soak. See the
@@ -50,7 +50,7 @@ Install the published RC with a reproducible Hex dependency:
 
 ```elixir
 defp deps do
-  [{:arbor_rpc, "== 1.0.0-rc.4"}]
+  [{:arbor_rpc, "== 1.0.0-rc.5"}]
 end
 ```
 
@@ -113,8 +113,8 @@ Cleanup closes the child's stdin first. TERM follows only if the child outlives
 `:eof_grace` (250 ms), and KILL follows `:term_grace` (100 ms), all within
 `:cleanup_timeout` (500 ms). A child that exits on EOF, as MCP and ACP servers
 should, is never signalled. In group mode, once the leader has exited, the rest
-of its group is signalled without the EOF grace. A stream failure (frame, queue
-or mailbox pressure, a helper protocol error) also skips the EOF grace, so the
+of its group is signalled without the EOF grace. A stream failure (an oversized
+frame, mailbox pressure, a helper protocol error) also skips the EOF grace, so the
 error reaches readers promptly. KILL is always sent before the budget ends,
 even when the helper wakes late. An omitted `:eof_grace` shrinks
 to fit a smaller budget; `eof_grace: 0` restores immediate TERM.
@@ -130,9 +130,7 @@ Repeated close uses that receipt; after expiry/loss it returns
 `:cleanup_status_unavailable`, rather than inventing success. A close-call timeout
 retains its error and force-stops only the matching private Actor generation;
 the Guardian continues owned native cleanup. Guardian/helper death or receipt
-loss is explicitly unconfirmed. The retired private `Subprocess.Cleanup`
-`proof/3`, `run/3` and `after_exit/3` return `:unsupported_unmanaged_cleanup` and
-never signal a supplied numeric identity or close a supplied Port.
+loss is explicitly unconfirmed.
 
 ## Delivery and pressure
 
@@ -167,9 +165,36 @@ Queued and unacknowledged frames share count/byte limits. A native data credit
 permits one chunk of at most 16 KiB before Actor framing admission. Cleanup and
 terminal/control packets have reserved finite capacity and progress without a
 returned data credit. Output remains collectible after observed vendor exit;
-EOF/final bytes, cleanup receipt and helper exit are separate events. Oversized
-frames, input chunks and queues retain their explicit errors and accepted prefix
-frames. An abandoned drain expires after `:closed_retention` (5 seconds).
+EOF/final bytes, cleanup receipt and helper exit are separate events.
+
+A full queue applies backpressure. The rest of the chunk waits, its credit is
+not returned, and the child blocks on its output pipe until a reader or an
+acknowledgement makes room, so a burst larger than `:max_queue_frames` (1024)
+or `:max_queue_bytes` (4 MiB) arrives complete and in order. Before
+`1.0.0-rc.5` such a burst closed the child with `:queue_frame_limit` or
+`:queue_byte_limit`. A consumer that stops reading now stalls the child instead
+of failing it; use your protocol's request timeouts to notice. Oversized frames
+and input chunks, and a frame larger than `:max_queue_bytes`, retain their
+explicit errors and accepted prefix frames.
+
+The queue limits are hard caps only while the child is running. A child that
+has exited cannot wait on its pipe, and the helper keeps that pipe for
+`:closed_retention` (5 seconds) and no longer. So once the child exits, its
+remaining output is taken into the queue without waiting for readers, up to a
+fixed allowance of 131,072 frames and 1 MiB beyond `:max_queue_frames` and
+`:max_queue_bytes`. The allowance is not configurable. It is sized for the
+default 64 KiB pipe plus the 16 KiB chunk in flight, even when every byte is
+an empty line. Output beyond it (a descendant that outlives the child and
+keeps writing, or a pipe enlarged beyond the default and filled with very
+short lines) is held back again, and whatever has not been read when
+`:closed_retention` ends is dropped with `{:final_output_unconfirmed, status}`.
+
+When the child exits or the stream fails, frames already queued stay
+collectible while a reader keeps taking them. That drain expires, with
+`{:drain_timeout, reason}`, only when the reader has been idle for
+`:closed_retention`; before `1.0.0-rc.5` it expired that long after the close
+whether or not a reader was collecting. An explicit `close/1` and the owner's
+death still discard queued frames at once.
 
 Supported writes reserve aggregate count/byte credit before owner retention or
 mailbox entry. Defaults are `max_pending_writes: 64` and
@@ -177,10 +202,9 @@ mailbox entry. Defaults are `max_pending_writes: 64` and
 `max_write_bytes: 1_048_576` per write. Valid iodata is detached after the logical
 size check; small subbinaries cannot retain large backing binaries in the
 ledger. A coalesced payload-free wake and one maintenance timer replace
-per-caller payload messages. Busy capacity or finite CAS contention returns
-`{:error, :backpressure}`. The Actor's immutable configuration also applies to
-`Subprocess.call(handle, {:write, data}, timeout)`; forged facade limits cannot
-raise it. Arbitrary raw same-VM sends/private Actor calls remain outside this
+per-caller payload messages. Busy capacity returns `{:error, :backpressure}`,
+as can two callers racing for the last credit. The Actor's immutable configuration is what applies; forged facade limits
+cannot raise it. Arbitrary raw same-VM sends/private Actor calls remain outside this
 supported mailbox boundary.
 
 Normal writes use one original `cleanup_timeout + 1000` ms call cutoff through
@@ -206,7 +230,7 @@ helper stdin admission, not vendor consumption: admitted bytes can reach stdin
 later. The separate single native command packet and helper stdin queue are
 bounded by the per-write cap. Kernel pipes, OTP Port-driver allocation,
 caller-owned input/mailboxes and application-retained output are outside these
-counters. Iodata traversal/materialization and whole-row ETS CAS work are
+counters. Iodata traversal/materialization and ledger bookkeeping are
 cooperative, not a hard per-call CPU/RSS guarantee. Broader platform, blocked
 write/reaping and total-memory measurement remain release gates.
 
@@ -216,7 +240,7 @@ write/reaping and total-memory measurement remain release gates.
 The capturing caller owns the child. Defaults are one 5-second read deadline and
 1 MiB of total output, including CR, LF, blank lines and unfinished EOF bytes.
 Nonzero vendor status is returned for caller interpretation. Byte overflow is
-`:output_too_large`; frame-count/mailbox pressure remains explicit. Truncated
+`:output_too_large`; mailbox pressure remains explicit. Truncated
 output is never successful. Known cleanup failure includes the original capture
 reason. Cleanup has a separate finite budget after read expiry, plus finite Actor
 scheduling allowance. PATH, isolation, environment overrides, cwd, stderr and
@@ -272,7 +296,7 @@ MIX_ENV=dev mix docs --warnings-as-errors
 ExDoc is a dev-only dependency and does not run in consumer applications. Source
 links use `v<version>` in `trust-arbor/arbor_rpc`, with repository-root source
 paths.
-This candidate uses the prospective owning `v1.0.0-rc.4` tag. New versions require
+This candidate uses the prospective owning `v1.0.0-rc.5` tag. New versions require
 their own reviewed source and fresh tag.
 
 
@@ -292,7 +316,7 @@ MIX_ENV=test mix deps.compile
 mix test --warnings-as-errors --no-deps-check
 elixir scripts/check_boundaries.exs
 mix hex.build
-python3 scripts/check_archive_consumer.py . --expected-version 1.0.0-rc.4
+python3 scripts/check_archive_consumer.py . --expected-version 1.0.0-rc.5
 ```
 
 The archive check unpacks exactly one RPC source archive into a fresh consumer,

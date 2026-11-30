@@ -1,5 +1,11 @@
 defmodule Arbor.RPC.StdioFraming do
-  @moduledoc "Shared StdioFraming mechanics."
+  @moduledoc """
+  Reads and writes newline-delimited frames on an Erlang IO device, byte-exact
+  for valid UTF-8 whichever encoding the device was opened with.
+
+  Use it for a program's own standard input and output. Output from a child
+  process is framed by `Arbor.RPC.Framing` through `Arbor.RPC.FramedStream`.
+  """
 
   # The one place that knows how a JSON-RPC frame crosses an IO device.
   #

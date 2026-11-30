@@ -1,5 +1,13 @@
 defmodule Arbor.RPC.JSONRPC do
-  @moduledoc "Shared JSONRPC mechanics."
+  @moduledoc """
+  Builds and classifies JSON-RPC 2.0 messages.
+
+  The builders return plain maps for the caller to encode. `parse_unvalidated/1`
+  decodes a frame, or takes an already decoded term, and sorts it into a
+  request, notification, result, error or batch. It checks only the envelope:
+  method names, parameters, ids and error objects are returned as received for
+  the protocol layer to validate.
+  """
 
   @jsonrpc "2.0"
 

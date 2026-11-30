@@ -12,9 +12,19 @@ defmodule Arbor.RPC.Subprocess do
 
   `Arbor.RPC.FramedStream` provides pull delivery or acknowledged push delivery.
   The configured frame count and bytes include queued and unacknowledged frames.
-  An oversized frame, input chunk or queue closes the child with an explicit
-  error. One native raw-data credit bounds data delivered to the actor before
-  framed admission; terminal/control packets have separately reserved capacity.
+  A full queue holds the child back: the rest of the current chunk waits, its
+  native credit is not returned, and the child blocks on its output pipe until
+  readers make room, so a burst larger than the queue is delivered complete. A
+  reader that stops reading therefore stalls the child; bound that with the
+  application's own timeouts. The limits are hard caps only while the child runs:
+  once it has exited, its remaining output is queued without waiting for
+  readers, up to a fixed 131,072 frames and 1 MiB beyond the limits, because the
+  helper keeps an exited child's pipe only for `:closed_retention`. Output
+  past that allowance is held back again and dropped with
+  `{:final_output_unconfirmed, status}` if unread when the retention ends. An oversized frame or input chunk, or a frame
+  larger than `:max_queue_bytes`, closes the child with an explicit error. One
+  native raw-data credit bounds data delivered to the actor before framed
+  admission; terminal/control packets have separately reserved capacity.
   Supported writes additionally reserve count and byte credit before retaining
   detached payloads in the Actor-owned ledger. A coalesced wake carries no
   payload to the Actor mailbox. These managed bounds do not include kernel
@@ -36,7 +46,7 @@ defmodule Arbor.RPC.Subprocess do
   sends TERM only if the child outlives `:eof_grace`, and sends KILL after
   `:term_grace`; a child that exits on EOF is never signalled. In group mode an
   exited leader's remaining group is signalled without the EOF grace, and a
-  stream failure (frame, queue or mailbox pressure) skips it as well. The
+  stream failure (an oversized frame, mailbox pressure) skips it as well. The
   budget must cover `eof_grace + term_grace + 50` ms; an omitted `:eof_grace`
   shrinks to fit a smaller budget, while an explicit one is validated.
   Explicit close stops the actor. Natural exit or pressure failure drains
@@ -51,7 +61,7 @@ defmodule Arbor.RPC.Subprocess do
   arbitrary descendant tree. Escaped descendants are outside this contract.
   Actual vendor status, final output/EOF and helper status remain distinct.
   Helper/guardian loss cannot confirm cleanup. Numeric PID diagnostics are not
-  signalling authority; retired unmanaged cleanup is unsupported.
+  signalling authority.
 
   Reviewed C source ships rather than a prebuilt helper. On macOS/Darwin and
   Linux, source installation builds it when a C17 compiler is available; without
@@ -161,9 +171,10 @@ defmodule Arbor.RPC.Subprocess do
   directory, stderr redirection and group policy are the same as `open/2`.
   `:owner` is always the capturing caller for this finite operation.
 
-  Byte overflow reports `:output_too_large`; count/mailbox pressure retains
-  `:queue_frame_limit` / `:mailbox_pressure`. Managed frame count remains bounded
-  even when output consists of many empty lines. Cleanup failure takes precedence
+  Byte overflow reports `:output_too_large`; mailbox pressure retains
+  `:mailbox_pressure`. Managed frame count remains bounded even when output
+  consists of many empty lines: a full frame queue only holds the child back
+  until capture has read it. Cleanup failure takes precedence
   and includes the capture result's reason in `{:cleanup_failed, reason, cleanup}`.
   If close is unconfirmed, capture force-stops only its own freshly opened
   actor so its guardian attempts bounded cleanup, retaining the explicit error.
@@ -178,7 +189,8 @@ defmodule Arbor.RPC.Subprocess do
   @doc """
   Admits a bounded write without suspending on a busy native stdin queue.
 
-  Count/byte exhaustion or finite ledger contention returns `{:error, :backpressure}`.
+  Count/byte exhaustion returns `{:error, :backpressure}`, as can two callers
+  racing for the last credit.
   The per-write byte cap uses the Actor's immutable configuration; admitted
   iodata is detached before owner retention. The default original call deadline
   is `cleanup_timeout + 1000` ms and covers validation, admission, queueing and

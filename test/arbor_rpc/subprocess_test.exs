@@ -1,7 +1,7 @@
 defmodule Arbor.RPC.SubprocessTest do
   use ExUnit.Case, async: false
   alias Arbor.RPC.{FramedStream, Subprocess}
-  alias Arbor.RPC.Subprocess.{Cleanup, Command}
+  alias Arbor.RPC.Subprocess.Command
 
   @moduletag timeout: 10_000
 
@@ -166,31 +166,6 @@ defmodule Arbor.RPC.SubprocessTest do
     eventually(fn -> not alive?(child) end)
   end
 
-  test "retired unmanaged cleanup never signals a stale or decoy numeric identity" do
-    decoy = shell("exec cat")
-    decoy_pid = Subprocess.os_pid(decoy)
-    port = exited_port()
-
-    assert {:error, :unsupported_unmanaged_cleanup} = Cleanup.proof(port, true, 500)
-
-    # Model PID reuse with a separate, owned live child. Its PID is deliberately
-    # placed in the stale proof only after the original Port's actual exit.
-    assert {:error, :unsupported_unmanaged_cleanup} =
-             Cleanup.run(%{pid: decoy_pid, group: false}, port,
-               cleanup_timeout: 500,
-               term_grace: 100
-             )
-
-    assert {:error, :unsupported_unmanaged_cleanup} =
-             Cleanup.after_exit(%{pid: decoy_pid, group: true}, port, [])
-
-    # The unmanaged fixture has already exited; only its owning test closes it.
-    assert Port.info(port) != nil
-    Port.close(port)
-    assert :ok = Subprocess.write(decoy, "still alive\n")
-    assert {:ok, "still alive"} = FramedStream.next(decoy, 500)
-  end
-
   test "immediate lifetime-owner shutdown reaps actors around fast child exit" do
     for _ <- 1..10 do
       owner =
@@ -216,16 +191,100 @@ defmodule Arbor.RPC.SubprocessTest do
     assert :ok = Subprocess.close(handle)
   end
 
-  test "count and aggregate bytes reject pressure while preserving accepted prefix" do
-    handle = shell("printf 'a\\nb\\nc\\n'; sleep 1", max_queue_frames: 2)
-    eventually(fn -> Subprocess.stats!(handle).closed end)
-    assert {:ok, "a"} = FramedStream.next(handle, 0)
-    assert {:ok, "b"} = FramedStream.next(handle, 0)
-    assert {:closed, :queue_frame_limit, ""} = FramedStream.next(handle, 0)
+  test "a full queue holds the child back and delivers every frame in order" do
+    # The child stays alive until told to exit, so the queue limit applies.
+    handle = shell("printf 'a\\nb\\nc\\n'; read go; exit 7", max_queue_frames: 2)
+    eventually(fn -> Subprocess.stats!(handle).frames == 2 end)
+    Process.sleep(30)
+    # The third frame waits outside the queue; nothing is closed or dropped.
+    assert %{frames: 2, closed: false} = Subprocess.stats!(handle)
+    assert {:ok, "a"} = FramedStream.next(handle, 500)
+    assert {:ok, "b"} = FramedStream.next(handle, 500)
+    assert {:ok, "c"} = FramedStream.next(handle, 500)
+    assert :ok = Subprocess.write(handle, "go\n")
+    assert {:closed, {:exit_status, 7}, ""} = FramedStream.next(handle, 1000)
 
     handle = shell("printf 'ab\\ncd\\n'; sleep 1", max_queue_bytes: 3)
+    eventually(fn -> Subprocess.stats!(handle).frames == 1 end)
     assert {:ok, "ab"} = FramedStream.next(handle, 500)
+    assert {:ok, "cd"} = FramedStream.next(handle, 500)
+    assert Subprocess.connected?(handle)
+  end
+
+  @tag timeout: 120_000
+  test "a burst far past the queue limits reaches a subscriber complete and in order" do
+    lines = 5_000
+    handle = shell("seq 1 #{lines}; read go; exit 3", max_queue_frames: 16)
+    generation = Subprocess.identity(handle)
+    assert :ok = FramedStream.subscribe(handle, self(), window: 1)
+
+    for number <- 1..lines do
+      expected = Integer.to_string(number)
+      assert_receive {:arbor_rpc, ^generation, {:frame, token, ^expected}}, 5_000
+      if rem(number, 250) == 0, do: assert(Subprocess.stats!(handle).frames <= 16)
+      assert :ok = FramedStream.ack(handle, token)
+    end
+
+    assert :ok = Subprocess.write(handle, "go\n")
+    assert_receive {:arbor_rpc, ^generation, {:closed, {:exit_status, 3}, ""}}, 5_000
+  end
+
+  # Once the child has exited nothing holds its remaining output back, so it
+  # is all queued at once and the stream closes. A reader slower in total than
+  # `closed_retention`, but never idle that long, still collects every frame.
+  test "a slow reader collects an exited child's output and its status" do
+    for mode <- [:pull, :push] do
+      handle = shell("seq 1 60; exit 9", max_queue_frames: 2, closed_retention: 500)
+      generation = Subprocess.identity(handle)
+      if mode == :push, do: assert(:ok = FramedStream.subscribe(handle, self(), window: 1))
+      eventually(fn -> Subprocess.stats!(handle).closed end)
+
+      for number <- 1..60 do
+        expected = Integer.to_string(number)
+        # 60 frames at 20 ms each take more than twice the retention.
+        Process.sleep(20)
+
+        case mode do
+          :pull ->
+            assert {:ok, ^expected} = FramedStream.next(handle, 1_000)
+
+          :push ->
+            assert_receive {:arbor_rpc, ^generation, {:frame, token, ^expected}}, 1_000
+            assert :ok = FramedStream.ack(handle, token)
+        end
+      end
+
+      case mode do
+        :pull -> assert {:closed, {:exit_status, 9}, ""} = FramedStream.next(handle, 1_000)
+        :push -> assert_receive {:arbor_rpc, ^generation, {:closed, {:exit_status, 9}, ""}}, 1_000
+      end
+    end
+  end
+
+  # A descendant that outlives the child and keeps writing is not the child's
+  # remaining output. Past the post-exit allowance the queue holds back again,
+  # and the fixed retention ends the stream as unconfirmed.
+  test "output from a descendant that outlives the child stays bounded" do
+    handle =
+      shell("(yes hi | head -n 400000) & exit 0", max_queue_frames: 4, closed_retention: 2_000)
+
+    # The queue takes exactly the post-exit allowance beyond its limit and
+    # then holds back, so the stream ends unconfirmed when the retention does.
+    eventually(fn -> Subprocess.stats!(handle).closed end, 600)
+    assert %{frames: 131_076, queued: 131_076} = Subprocess.stats!(handle)
+    assert {:ok, "hi"} = FramedStream.next(handle, 1_000)
+    assert :ok = Subprocess.close(handle)
+  end
+
+  test "a frame larger than the whole queue is an explicit error" do
+    handle = shell("printf 'abcd\\n'; sleep 1", max_queue_bytes: 3)
     assert {:closed, :queue_byte_limit, ""} = FramedStream.next(handle, 500)
+
+    # The post-exit allowance does not admit it either: the frame arrives
+    # from a descendant well after the child has exited.
+    handle = shell("(sleep 0.3; printf 'abcd\\n') & exit 0", max_queue_bytes: 3)
+    eventually(fn -> :sys.get_state(hd(Subprocess.linked_processes(handle))).exited end)
+    assert {:closed, :queue_byte_limit, ""} = FramedStream.next(handle, 2_000)
   end
 
   test "credit accounts for in-flight frames and only the subscriber may acknowledge" do
@@ -250,17 +309,21 @@ defmodule Arbor.RPC.SubprocessTest do
     refute_receive {:arbor_rpc, ^generation, {:closed, _, _}}, 30
   end
 
-  test "acknowledging nothing does not free pressure in the queue" do
+  test "unacknowledged frames count against the queue until they are acknowledged" do
     handle = shell("printf 'a\\n'; sleep 0.05; printf 'b\\nc\\n'; sleep 1", max_queue_frames: 2)
     generation = Subprocess.identity(handle)
     assert :ok = FramedStream.subscribe(handle, self())
     assert_receive {:arbor_rpc, ^generation, {:frame, first, "a"}}, 500
-    eventually(fn -> Subprocess.stats!(handle).closed end)
-    assert %{frames: 2, inflight: 1, queued: 1} = Subprocess.stats!(handle)
+    eventually(fn -> match?(%{frames: 2, inflight: 1, queued: 1}, Subprocess.stats!(handle)) end)
+    # "c" is held back: the in-flight frame still occupies the queue.
+    Process.sleep(30)
+    assert %{frames: 2, inflight: 1, queued: 1, closed: false} = Subprocess.stats!(handle)
     assert :ok = FramedStream.ack(handle, first)
     assert_receive {:arbor_rpc, ^generation, {:frame, second, "b"}}, 500
     assert :ok = FramedStream.ack(handle, second)
-    assert_receive {:arbor_rpc, ^generation, {:closed, :queue_frame_limit, ""}}, 500
+    assert_receive {:arbor_rpc, ^generation, {:frame, third, "c"}}, 500
+    assert :ok = FramedStream.ack(handle, third)
+    assert Subprocess.connected?(handle)
   end
 
   test "a timed-out reader and a dead reader cannot consume a later frame" do
@@ -827,27 +890,6 @@ defmodule Arbor.RPC.SubprocessTest do
       {:closed, {:exit_status, 0}, ""} -> []
       result -> flunk("unexpected environment probe result: #{inspect(result)}")
     end
-  end
-
-  defp exited_port do
-    port =
-      Port.open({:spawn_executable, ~c"/usr/bin/printf"}, [
-        :binary,
-        :use_stdio,
-        :exit_status,
-        :eof,
-        args: ["done"]
-      ])
-
-    receive do
-      {^port, {:exit_status, 0}} = actual_exit -> send(self(), actual_exit)
-    after
-      1000 -> flunk("child did not actually exit")
-    end
-
-    assert {:os_pid, pid} = Port.info(port, :os_pid)
-    assert pid > 1
-    port
   end
 
   defp alive?(pid) do

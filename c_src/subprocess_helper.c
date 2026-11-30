@@ -1,4 +1,4 @@
-/* Arbor RPC native subprocess helper. Protocol version 2; source-build draft.
+/* Arbor RPC native subprocess helper. Protocol version 2; built from source.
  * Protocol: big-endian uint32 packet length followed by version+type+payload.
  * Input I=stdin bytes, F=stdin EOF after admitted bytes drain, A=one output
  * credit, H=finite owner lease, C=cleanup, X=cleanup without the EOF grace,
@@ -184,6 +184,10 @@ static void failed_signal(struct broker *b) {
    * zombie. Actual owned-child exit still permits reaping followed only by
    * the read-only absence check; occupied/unknown groups stay unconfirmed. */
   bool exited = observe(b);
+  /* macOS also returns EPERM for a child that is exiting but not yet
+   * waitable. The child stays owned and unreaped, so keep waiting: its exit
+   * wakes the loop, and the cleanup budget still ends an unobserved wait. */
+  if (!exited && b->owns) return;
   finish(b, exited && b->owns);
 }
 static void send_term(struct broker *b) {

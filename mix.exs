@@ -166,7 +166,12 @@ defmodule Mix.Tasks.Compile.ArborRpcNative do
 
   # Warnings fail the build only in this repository: dependencies compile in :prod.
   defp flags do
-    base = ~w(-std=c17 -O2 -Wall -Wextra -pedantic)
+    # Stack protection and fortified libc calls cost nothing measurable here.
+    # The -U avoids a redefinition warning where the compiler presets a level.
+    base =
+      ~w(-std=c17 -O2 -Wall -Wextra -pedantic -fstack-protector-strong) ++
+        ~w(-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2)
+
     if Mix.env() in [:dev, :test], do: base ++ ["-Werror"], else: base
   end
 
@@ -177,7 +182,7 @@ end
 
 defmodule Arbor.RPC.MixProject do
   use Mix.Project
-  @version "1.0.0-rc.4"
+  @version "1.0.0-rc.5"
   def project do
     [
       app: :arbor_rpc,

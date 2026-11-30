@@ -4,6 +4,14 @@ defmodule Arbor.RPC.Subprocess.Guardian do
 
   alias Arbor.RPC.Subprocess.{NativeBackend, NativeProtocol, Receipt, WriteAdmission}
 
+  # A control command (credit, heartbeat, close) is refused with :backpressure
+  # while the Port is still draining a large write into the helper. That is
+  # transient, so the command is kept and retried: when the write is
+  # acknowledged, and on a short timer. A helper that refuses for as long as
+  # its owner lease (5 s, see NativeBackend) is failed as before.
+  @control_retry_ms 25
+  @control_stall_ms 5_000
+
   def start(owner, actor, generation, command, opts, limits) do
     GenServer.start(__MODULE__, {owner, actor, generation, command, opts, limits},
       timeout: limits.startup_timeout + limits.cleanup_timeout + 250
@@ -69,6 +77,7 @@ defmodule Arbor.RPC.Subprocess.Guardian do
          sequence: 0,
          write_sequence: 0,
          write: nil,
+         timed_out_write: nil,
          input_closed: false,
          receipt: nil,
          close_waiters: [],
@@ -79,7 +88,11 @@ defmodule Arbor.RPC.Subprocess.Guardian do
          helper_eof: false,
          helper_status: nil,
          terminal_sent: false,
-         completion_timer: nil
+         completion_timer: nil,
+         deferred: [],
+         deferred_since: nil,
+         retry_timer: nil,
+         cleanup_timer: nil
        }, {:continue, :credit}}
     else
       {:error, reason} -> {:stop, reason}
@@ -120,12 +133,7 @@ defmodule Arbor.RPC.Subprocess.Guardian do
   end
 
   @impl true
-  def handle_continue(:credit, state) do
-    case command(state, :credit) do
-      :ok -> {:noreply, state}
-      {:error, reason} -> {:noreply, fail(state, reason)}
-    end
-  end
+  def handle_continue(:credit, state), do: {:noreply, control(state, :credit)}
 
   @impl true
   def handle_call(_request, {caller, _tag}, state) when node(caller) != node(),
@@ -217,14 +225,7 @@ defmodule Arbor.RPC.Subprocess.Guardian do
   def handle_cast({generation, actor, {:ack, sequence}}, state)
       when generation == state.generation and actor == state.actor and sequence == state.chunk and
              is_integer(sequence) and sequence > 0 do
-    state = %{state | chunk: nil}
-
-    state =
-      case command(state, :credit, sequence) do
-        :ok -> state
-        {:error, reason} -> fail(state, reason)
-      end
-
+    state = control(%{state | chunk: nil}, :credit, sequence)
     {:noreply, terminal(state)}
   end
 
@@ -258,14 +259,9 @@ defmodule Arbor.RPC.Subprocess.Guardian do
 
   def handle_info(:heartbeat, state) do
     state =
-      if state.receipt == nil and not state.closing do
-        case command(state, :heartbeat) do
-          :ok -> state
-          {:error, reason} -> fail(state, reason)
-        end
-      else
-        state
-      end
+      if state.receipt == nil and not state.closing,
+        do: control(state, :heartbeat),
+        else: state
 
     Process.send_after(self(), :heartbeat, 1000)
     {:noreply, terminal(state)}
@@ -274,21 +270,31 @@ defmodule Arbor.RPC.Subprocess.Guardian do
   def handle_info({:write_timeout, sequence}, %{write: {sequence, from, _timer, context}} = state) do
     WriteAdmission.uncertain(context, {:error, :write_admission_timeout})
     GenServer.reply(from, {:uncertain, {:error, :write_admission_timeout}})
-    {:noreply, begin_cleanup(%{state | write: nil}, :prompt)}
+    # The helper may still acknowledge this write once it reads it.
+    state = %{state | write: nil, timed_out_write: {sequence, context}}
+    {:noreply, terminal(begin_cleanup(state, :prompt))}
   end
+
+  def handle_info({:retry_control, ref}, %{retry_timer: {ref, _timer}} = state),
+    do: {:noreply, terminal(flush_deferred(%{state | retry_timer: nil}))}
+
+  # A retry that was cancelled after its message was already queued.
+  def handle_info({:retry_control, _stale}, state), do: {:noreply, state}
 
   def handle_info(:cleanup_timeout, %{receipt: nil} = state),
     do: {:noreply, terminal(fail(state, :cleanup_timeout))}
 
   def handle_info(:receipt_expired, state), do: {:stop, :normal, state}
 
-  def handle_info(:final_output_timeout, %{terminal_sent: true} = state), do: {:noreply, state}
-
-  def handle_info(:final_output_timeout, state) do
+  def handle_info({:final_output_timeout, ref}, %{completion_timer: {ref, _timer}} = state)
+      when not state.terminal_sent do
     send_event(state, {:closed, {:final_output_unconfirmed, state.vendor_status}})
     command(state, :quit)
     {:noreply, %{state | terminal_sent: true}}
   end
+
+  # Terminal already sent.
+  def handle_info({:final_output_timeout, _ref}, state), do: {:noreply, state}
 
   def handle_info({:DOWN, monitor, :process, _pid, _reason}, state)
       when monitor == state.actor_monitor or monitor == state.owner_monitor do
@@ -304,8 +310,10 @@ defmodule Arbor.RPC.Subprocess.Guardian do
   end
 
   defp event({:vendor_exit, status}, %{vendor_status: nil} = state) do
-    timer = Process.send_after(self(), :final_output_timeout, state.limits.closed_retention)
-    begin_cleanup(%{state | vendor_status: status, completion_timer: timer})
+    # The Actor stops holding output back once the child has exited, so what
+    # is left in the pipe is collected well inside the retention below.
+    send_event(state, :vendor_exited)
+    begin_cleanup(arm_completion(%{state | vendor_status: status}))
   end
 
   defp event(:stdout_eof, state), do: %{state | stdout_eof: true}
@@ -317,7 +325,16 @@ defmodule Arbor.RPC.Subprocess.Guardian do
     Process.cancel_timer(timer)
     WriteAdmission.complete(context, result)
     GenServer.reply(from, result)
-    %{state | write: nil}
+    # The helper has taken the whole write, so the Port has drained.
+    flush_deferred(%{state | write: nil})
+  end
+
+  # A late acknowledgement of a write that already timed out settles its
+  # uncertain outcome; it is not a protocol error.
+  defp event({:write_result, sequence, result}, %{timed_out_write: {sequence, context}} = state) do
+    WriteAdmission.complete(context, result)
+    # As for any acknowledged write, the Port has drained.
+    flush_deferred(%{state | timed_out_write: nil})
   end
 
   defp event({:cleanup, direct?, scope?, status, _signals, child}, state)
@@ -347,22 +364,13 @@ defmodule Arbor.RPC.Subprocess.Guardian do
   defp begin_cleanup(state, mode \\ :graceful)
 
   # A prompt request still cuts short an orderly cleanup's EOF grace.
-  defp begin_cleanup(%{closing: true} = state, :prompt) when is_nil(state.receipt) do
-    case command(state, :close_now) do
-      :ok -> state
-      {:error, reason} -> fail(state, reason)
-    end
-  end
+  defp begin_cleanup(%{closing: true} = state, :prompt) when is_nil(state.receipt),
+    do: control(state, :close_now)
 
   defp begin_cleanup(%{closing: true} = state, _mode), do: state
 
   defp begin_cleanup(state, mode) do
-    Process.send_after(self(), :cleanup_timeout, state.limits.cleanup_timeout + 100)
-
-    case command(state, if(mode == :prompt, do: :close_now, else: :close)) do
-      :ok -> %{state | closing: true}
-      {:error, reason} -> fail(%{state | closing: true}, reason)
-    end
+    control(%{state | closing: true}, if(mode == :prompt, do: :close_now, else: :close))
   end
 
   defp fail(%{receipt: receipt} = state, _reason) when not is_nil(receipt), do: state
@@ -406,7 +414,7 @@ defmodule Arbor.RPC.Subprocess.Guardian do
 
       state.vendor_status != nil and state.stdout_eof and state.chunk == nil and
           state.receipt != nil ->
-        if state.completion_timer, do: Process.cancel_timer(state.completion_timer)
+        state = cancel_completion(state)
         send_event(state, {:closed, {:exit_status, state.vendor_status}})
         command(state, :quit)
         %{state | terminal_sent: true}
@@ -418,6 +426,99 @@ defmodule Arbor.RPC.Subprocess.Guardian do
 
   defp command(state, type, sequence \\ 0),
     do: NativeBackend.command(state.port, NativeProtocol.command(type, state.token, sequence))
+
+  # Sends a control command that must reach the helper. Commands already
+  # waiting go first, so their order is kept.
+  defp control(state, type, sequence \\ 0)
+
+  defp control(%{deferred: []} = state, type, sequence) do
+    case command(state, type, sequence) do
+      :ok -> sent(state, type)
+      {:error, :backpressure} -> defer(state, type, sequence)
+      {:error, reason} -> fail(state, reason)
+    end
+  end
+
+  defp control(state, type, sequence), do: state |> defer(type, sequence) |> flush_deferred()
+
+  # The helper's cleanup budget starts when it takes the close, so the
+  # Guardian's limit on it starts then too, not while the close is deferred.
+  defp sent(%{cleanup_timer: nil, receipt: nil} = state, type)
+       when type in [:close, :close_now] do
+    timer = Process.send_after(self(), :cleanup_timeout, state.limits.cleanup_timeout + 100)
+    %{state | cleanup_timer: timer}
+  end
+
+  defp sent(state, _type), do: state
+
+  # The output of an exited child is collected for `closed_retention`.
+  defp arm_completion(state) do
+    ref = make_ref()
+
+    timer =
+      Process.send_after(self(), {:final_output_timeout, ref}, state.limits.closed_retention)
+
+    %{state | completion_timer: {ref, timer}}
+  end
+
+  defp cancel_completion(%{completion_timer: nil} = state), do: state
+
+  defp cancel_completion(%{completion_timer: {_ref, timer}} = state) do
+    Process.cancel_timer(timer)
+    %{state | completion_timer: nil}
+  end
+
+  # One entry per command type bounds the list; a newer command replaces an
+  # older one of its type, and a prompt close replaces an orderly one.
+  defp defer(state, type, sequence) do
+    replaced = if type == :close_now, do: [:close, :close_now], else: [type]
+    kept = Enum.reject(state.deferred, fn {waiting, _sequence} -> waiting in replaced end)
+
+    kept =
+      if type == :close and Enum.any?(kept, &match?({:close_now, _}, &1)),
+        do: kept,
+        else: kept ++ [{type, sequence}]
+
+    arm_retry(%{state | deferred: kept, deferred_since: state.deferred_since || now()})
+  end
+
+  defp flush_deferred(%{deferred: []} = state),
+    do: disarm_retry(%{state | deferred_since: nil})
+
+  defp flush_deferred(%{deferred: [{type, sequence} | rest]} = state) do
+    case command(state, type, sequence) do
+      :ok ->
+        flush_deferred(sent(%{state | deferred: rest}, type))
+
+      {:error, :backpressure} ->
+        if now() - state.deferred_since >= @control_stall_ms,
+          do: abandon_deferred(state, :backpressure),
+          else: arm_retry(state)
+
+      {:error, reason} ->
+        abandon_deferred(state, reason)
+    end
+  end
+
+  # After a receipt `fail/2` changes nothing, so the waiting commands are
+  # dropped here to stop the retries.
+  defp abandon_deferred(state, reason),
+    do: fail(disarm_retry(%{state | deferred: [], deferred_since: nil}), reason)
+
+  defp arm_retry(%{retry_timer: nil} = state) do
+    ref = make_ref()
+    timer = Process.send_after(self(), {:retry_control, ref}, @control_retry_ms)
+    %{state | retry_timer: {ref, timer}}
+  end
+
+  defp arm_retry(state), do: state
+
+  defp disarm_retry(%{retry_timer: nil} = state), do: state
+
+  defp disarm_retry(%{retry_timer: {_ref, timer}} = state) do
+    Process.cancel_timer(timer)
+    %{state | retry_timer: nil}
+  end
 
   defp send_event(state, event),
     do: send(state.actor, {:arbor_rpc_native, self(), state.generation, event})
