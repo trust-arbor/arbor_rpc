@@ -74,6 +74,8 @@ class Case:
             self.child = ["/bin/sleep", "30"]
             self.cap = rng.choice([4096, 65536])
         self.credits = 0
+        self.credit_outstanding = False
+        self.credit_ahead = False
         self.data_packets = 0
         self.data_sequence = 0
         self.write_sequence = 0
@@ -151,6 +153,9 @@ class Case:
                 if sequence != self.data_sequence + 1 or not 1 <= len(body) - 16 <= CHUNK:
                     raise Failure(f"data packet {sequence} after {self.data_sequence}, {len(body) - 16} bytes")
                 self.data_sequence = sequence
+                # The credit that produced this packet is spent, unless one for
+                # the packet after it was already sent.
+                self.credit_outstanding, self.credit_ahead = self.credit_ahead, False
                 if self.data_packets > self.credits:
                     raise Failure(f"{self.data_packets} data packets for {self.credits} credits")
             elif len(body) != BODY_SIZES[kind]:
@@ -163,11 +168,17 @@ class Case:
             return packet(b"H", token)
         if roll < 0.22:
             sequence = rng.choice([self.data_sequence, self.data_sequence, 0, self.data_sequence + 1, rng.getrandbits(64)])
-            # The helper accepts only the sequence it last sent (0 before any
-            # data). It may already have sent the next packet, which this side
-            # has not read yet, so the following sequence can be valid too.
-            if sequence in (self.data_sequence, self.data_sequence + 1):
+            # The helper accepts one credit at a time, for the sequence it last
+            # sent (0 before any data). With a credit outstanding it may
+            # already have sent the next packet, unread here, so a credit for
+            # that sequence can be valid; nothing else can.
+            if sequence == self.data_sequence and not self.credit_outstanding:
                 self.credits += 1
+                self.credit_outstanding = True
+            elif (sequence == self.data_sequence + 1 and self.credit_outstanding
+                  and not self.credit_ahead):
+                self.credits += 1
+                self.credit_ahead = True
             return packet(b"A", token, struct.pack(">Q", sequence))
         if roll < 0.44:
             size = rng.choice([0, 1, self.cap - 1, self.cap, self.cap + 1, rng.randrange(0, self.cap + 4)])
@@ -233,10 +244,10 @@ class Case:
             cutoff = time.monotonic() + 3
             while alive(self.pid) and time.monotonic() < cutoff:
                 time.sleep(0.01)
-            if alive(self.pid) and self.proc.returncode == 0:
-                # Status 0 means the helper observed its child's exit, whether
-                # or not a receipt could still be delivered to the owner.
-                raise Failure(f"child {self.pid} outlived a helper that observed its exit")
+            if alive(self.pid):
+                # The helper signals its child before it gives up, so the child
+                # is gone whether or not the helper saw it exit.
+                raise Failure(f"child {self.pid} outlived the helper (status {self.proc.returncode})")
         finally:
             if self.proc.poll() is None:
                 self.proc.kill()

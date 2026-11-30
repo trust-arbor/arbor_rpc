@@ -221,8 +221,12 @@ defmodule Arbor.RPC.Subprocess.Actor do
       not :queue.is_empty(state.queue) ->
         {{:value, {frame, _received_at}}, queue} = :queue.out(state.queue)
 
-        reply(
-          {:ok, frame},
+        # Answered before held output is taken up: that can close the child,
+        # which waits on cleanup, and a reader with a short timeout would lose
+        # the frame already taken from the queue.
+        GenServer.reply(from, {:ok, frame})
+
+        noreply(
           drained(%{
             state
             | queue: queue,
@@ -433,12 +437,13 @@ defmodule Arbor.RPC.Subprocess.Actor do
     {frame_limit, byte_limit} = queue_limits(state)
 
     cond do
+      # A frame the configured queue could never hold is a configuration
+      # error, not pressure, whether or not the child has exited.
+      bytes > state.limits.max_queue_bytes ->
+        {:error, :queue_byte_limit}
+
       state.count + 1 > frame_limit ->
         {:error, :queue_full}
-
-      # A frame that could never fit is a configuration error, not pressure.
-      state.bytes + bytes > byte_limit and state.count == 0 ->
-        {:error, :queue_byte_limit}
 
       state.bytes + bytes > byte_limit ->
         {:error, :queue_full}
@@ -457,9 +462,11 @@ defmodule Arbor.RPC.Subprocess.Actor do
   # Holding output back only works while the child can wait on its pipe. Once
   # it has exited, the helper keeps the pipe for `closed_retention` and no
   # longer, so its remaining output is taken in without waiting for readers.
-  # That output is at most what a pipe holds; the allowance covers a 1 MiB
-  # pipe, and past it the queue holds back again so memory stays bounded.
-  @exit_allowance_frames 65_536
+  # That output is what the pipe holds plus the chunk in flight. The frame
+  # allowance covers the default 64 KiB pipe and a 16 KiB chunk even when
+  # every byte is an empty line; a larger pipe of very short lines can exceed
+  # it. Past the allowance the queue holds back again, so memory stays bounded.
+  @exit_allowance_frames 131_072
   @exit_allowance_bytes 1_048_576
 
   defp queue_limits(%{exited: true, limits: limits}),

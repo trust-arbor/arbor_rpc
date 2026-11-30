@@ -181,17 +181,20 @@ The queue limits are hard caps only while the child is running. A child that
 has exited cannot wait on its pipe, and the helper keeps that pipe for
 `:closed_retention` (5 seconds) and no longer. So once the child exits, its
 remaining output is taken into the queue without waiting for readers, up to a
-fixed allowance of 65,536 frames and 1 MiB beyond `:max_queue_frames` and
-`:max_queue_bytes`. The allowance is not configurable; it covers what a pipe
-of up to 1 MiB can hold. Output beyond it (in practice a descendant that
-outlives the child and keeps writing) is held back again, and whatever has
-not been read when `:closed_retention` ends is dropped with
-`{:final_output_unconfirmed, status}`.
+fixed allowance of 131,072 frames and 1 MiB beyond `:max_queue_frames` and
+`:max_queue_bytes`. The allowance is not configurable. It is sized for the
+default 64 KiB pipe plus the 16 KiB chunk in flight, even when every byte is
+an empty line. Output beyond it (a descendant that outlives the child and
+keeps writing, or a pipe enlarged beyond the default and filled with very
+short lines) is held back again, and whatever has not been read when
+`:closed_retention` ends is dropped with `{:final_output_unconfirmed, status}`.
 
-Frames already queued when the stream closes stay collectible while a reader
-keeps taking them. That drain expires, with `{:drain_timeout, reason}`, only
-when the reader has been idle for `:closed_retention`; before `1.0.0-rc.5` it
-expired that long after the close whether or not a reader was collecting.
+When the child exits or the stream fails, frames already queued stay
+collectible while a reader keeps taking them. That drain expires, with
+`{:drain_timeout, reason}`, only when the reader has been idle for
+`:closed_retention`; before `1.0.0-rc.5` it expired that long after the close
+whether or not a reader was collecting. An explicit `close/1` and the owner's
+death still discard queued frames at once.
 
 Supported writes reserve aggregate count/byte credit before owner retention or
 mailbox entry. Defaults are `max_pending_writes: 64` and

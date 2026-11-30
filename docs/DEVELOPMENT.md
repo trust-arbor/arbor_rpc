@@ -118,8 +118,8 @@ sanitizers (falling back to the installed helper where the compiler has none)
 and sends it 150 seeded cases of valid, malformed, stale and truncated owner
 commands. Each case checks that every packet the helper emits is well formed,
 that raw child data never exceeds the credit granted, that the helper exits
-within its budgets without a crash or sanitizer report, and that the child is
-gone whenever the helper reports having seen it exit. Widen a run before a release, and replay a failure with the seed and
+within its budgets without a crash or sanitizer report, and that its child is
+gone. Widen a run before a release, and replay a failure with the seed and
 case it prints:
 
 ```sh

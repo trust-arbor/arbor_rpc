@@ -111,14 +111,18 @@ defmodule Arbor.RPC.Subprocess.WriteAdmission do
     end
   end
 
-  # Admitted only when every row in the table, this one included, fits. When
-  # the rows that are over are other reservations still in progress, the
-  # newest of them withdraws and the others look again, so a burst racing for
+  # Admitted only when every row in the table, this one included, fits. A
+  # reservation that does not fit even without the reservations newer than it
+  # withdraws at once. One that only those newer reservations push over the
+  # limit waits for them to withdraw and looks again, so a burst racing for
   # the last credits fills them instead of refusing every caller.
   defp confirm(table, token, entry, fits?, flags, attempts) do
     rows = rows(table)
-    reserving = fn {_charge, row} -> :atomics.get(row.phase, 1) == -2 end
-    others_reserving = Enum.filter(rows, &(reserving.(&1) and elem(&1, 1).order != entry.order))
+
+    ahead =
+      Enum.reject(rows, fn {_charge, row} ->
+        row.order > entry.order and :atomics.get(row.phase, 1) == -2
+      end)
 
     cond do
       expired?(entry.deadline) ->
@@ -141,8 +145,7 @@ defmodule Arbor.RPC.Subprocess.WriteAdmission do
             if sealed?(flags), do: {:error, :closed}, else: {:error, :timeout}
         end
 
-      attempts > 0 and fits?.(total(rows -- others_reserving)) and
-          Enum.any?(others_reserving, fn {_charge, row} -> row.order > entry.order end) ->
+      attempts > 0 and fits?.(total(ahead)) ->
         :erlang.yield()
         confirm(table, token, entry, fits?, flags, attempts - 1)
 

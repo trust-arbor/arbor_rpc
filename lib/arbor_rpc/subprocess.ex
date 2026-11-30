@@ -18,7 +18,7 @@ defmodule Arbor.RPC.Subprocess do
   reader that stops reading therefore stalls the child; bound that with the
   application's own timeouts. The limits are hard caps only while the child runs:
   once it has exited, its remaining output is queued without waiting for
-  readers, up to a fixed 65,536 frames and 1 MiB beyond the limits, because the
+  readers, up to a fixed 131,072 frames and 1 MiB beyond the limits, because the
   helper keeps an exited child's pipe only for `:closed_retention`. Output
   past that allowance is held back again and dropped with
   `{:final_output_unconfirmed, status}` if unread when the retention ends. An oversized frame or input chunk, or a frame

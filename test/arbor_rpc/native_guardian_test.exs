@@ -64,6 +64,67 @@ defmodule Arbor.RPC.NativeGuardianTest do
              Subprocess.cleanup_receipt(handle)
   end
 
+  # A stopped helper leaves a large write in the Port, which stays busy, so
+  # every control command meets :backpressure for as long as the test wants.
+  describe "control commands against a Port that stays busy" do
+    setup do
+      size = 1_048_576
+
+      {:ok, handle} =
+        Subprocess.open(["/bin/sh", "-c", "cat > /dev/null"],
+          max_write_bytes: size,
+          max_pending_write_bytes: size * 2 + 65_536
+        )
+
+      [actor] = Subprocess.linked_processes(handle)
+      guardian = :sys.get_state(actor).guardian
+      {:os_pid, helper} = Port.info(:sys.get_state(guardian).port, :os_pid)
+      signal = fn name -> System.cmd("/bin/kill", ["-#{name}", Integer.to_string(helper)]) end
+
+      on_exit(fn ->
+        signal.("CONT")
+        Subprocess.close(handle)
+      end)
+
+      assert {_, 0} = signal.("STOP")
+      test = self()
+      payload = :binary.copy("z", size)
+      spawn(fn -> send(test, {:write, Subprocess.write(handle, payload)}) end)
+      # The write is not acknowledged, so the Guardian starts a prompt cleanup.
+      assert_receive {:write, {:error, _unacknowledged}}, 3_000
+      {:ok, handle: handle, guardian: guardian, signal: signal}
+    end
+
+    test "a deferred close is sent once the Port drains and cleanup is confirmed", context do
+      eventually(fn ->
+        Enum.any?(:sys.get_state(context.guardian).deferred, &match?({:close_now, _}, &1))
+      end)
+
+      # The cleanup limit has not started: the helper has not taken the close.
+      assert :sys.get_state(context.guardian).cleanup_timer == nil
+      assert {:error, :cleanup_pending} = Subprocess.cleanup_receipt(context.handle)
+      assert {_, 0} = context.signal.("CONT")
+
+      eventually(fn ->
+        match?({:ok, %Receipt{}}, Subprocess.cleanup_receipt(context.handle))
+      end)
+
+      assert {:ok, %Receipt{direct_child: :reaped, reason: nil}} =
+               Subprocess.cleanup_receipt(context.handle)
+    end
+
+    @tag timeout: 30_000
+    test "a helper that refuses commands for its owner lease is failed", context do
+      eventually(
+        fn -> match?({:ok, %Receipt{}}, Subprocess.cleanup_receipt(context.handle)) end,
+        800
+      )
+
+      assert {:ok, %Receipt{direct_child: :unconfirmed, reason: :backpressure}} =
+               Subprocess.cleanup_receipt(context.handle)
+    end
+  end
+
   test "immutable Actor write cap rejects forged facade limits and direct invalid writes" do
     {:ok, handle} = Subprocess.open(["/bin/cat"], max_write_bytes: 4)
     on_exit(fn -> Subprocess.close(handle) end)

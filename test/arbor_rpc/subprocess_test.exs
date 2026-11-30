@@ -211,6 +211,7 @@ defmodule Arbor.RPC.SubprocessTest do
     assert Subprocess.connected?(handle)
   end
 
+  @tag timeout: 120_000
   test "a burst far past the queue limits reaches a subscriber complete and in order" do
     lines = 5_000
     handle = shell("seq 1 #{lines}; read go; exit 3", max_queue_frames: 16)
@@ -263,12 +264,13 @@ defmodule Arbor.RPC.SubprocessTest do
   # A descendant that outlives the child and keeps writing is not the child's
   # remaining output. Past the post-exit allowance the queue holds back again,
   # and the fixed retention ends the stream as unconfirmed.
+  @tag timeout: 120_000
   test "output from a descendant that outlives the child stays bounded" do
     handle =
-      shell("(yes hi | head -n 300000) & exit 0", max_queue_frames: 4, closed_retention: 300)
+      shell("(yes hi | head -n 400000) & exit 0", max_queue_frames: 4, closed_retention: 300)
 
     eventually(fn -> Subprocess.stats!(handle).closed end, 300)
-    assert Subprocess.stats!(handle).frames <= 4 + 65_536
+    assert Subprocess.stats!(handle).frames <= 4 + 131_072
 
     {frames, closed} =
       Stream.repeatedly(fn -> FramedStream.next(handle, 1_000) end)
@@ -277,12 +279,17 @@ defmodule Arbor.RPC.SubprocessTest do
         other, count -> {:halt, {count, other}}
       end)
 
-    assert frames in 1..(4 + 65_536)
-    assert {:closed, {:final_output_unconfirmed, 0}, ""} = closed
+    assert frames in 1..(4 + 131_072)
+    # The stream can end inside a line, so the unfinished bytes vary.
+    assert {:closed, {:final_output_unconfirmed, 0}, _unfinished} = closed
   end
 
   test "a frame larger than the whole queue is an explicit error" do
     handle = shell("printf 'abcd\\n'; sleep 1", max_queue_bytes: 3)
+    assert {:closed, :queue_byte_limit, ""} = FramedStream.next(handle, 500)
+
+    # The post-exit allowance does not admit it either.
+    handle = shell("printf 'abcd\\n'", max_queue_bytes: 3)
     assert {:closed, :queue_byte_limit, ""} = FramedStream.next(handle, 500)
   end
 

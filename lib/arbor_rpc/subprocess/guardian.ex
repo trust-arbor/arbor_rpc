@@ -77,6 +77,7 @@ defmodule Arbor.RPC.Subprocess.Guardian do
          sequence: 0,
          write_sequence: 0,
          write: nil,
+         timed_out_write: nil,
          input_closed: false,
          receipt: nil,
          close_waiters: [],
@@ -269,7 +270,9 @@ defmodule Arbor.RPC.Subprocess.Guardian do
   def handle_info({:write_timeout, sequence}, %{write: {sequence, from, _timer, context}} = state) do
     WriteAdmission.uncertain(context, {:error, :write_admission_timeout})
     GenServer.reply(from, {:uncertain, {:error, :write_admission_timeout}})
-    {:noreply, terminal(begin_cleanup(%{state | write: nil}, :prompt))}
+    # The helper may still acknowledge this write once it reads it.
+    state = %{state | write: nil, timed_out_write: {sequence, context}}
+    {:noreply, terminal(begin_cleanup(state, :prompt))}
   end
 
   def handle_info({:retry_control, ref}, %{retry_timer: {ref, _timer}} = state),
@@ -324,6 +327,13 @@ defmodule Arbor.RPC.Subprocess.Guardian do
     GenServer.reply(from, result)
     # The helper has taken the whole write, so the Port has drained.
     flush_deferred(%{state | write: nil})
+  end
+
+  # A late acknowledgement of a write that already timed out settles its
+  # uncertain outcome; it is not a protocol error.
+  defp event({:write_result, sequence, result}, %{timed_out_write: {sequence, context}} = state) do
+    WriteAdmission.complete(context, result)
+    %{state | timed_out_write: nil}
   end
 
   defp event({:cleanup, direct?, scope?, status, _signals, child}, state)

@@ -38,6 +38,27 @@ defmodule Arbor.RPC.NativeHelperCTest do
     assert status == 0, output
   end
 
+  # On macOS, kill returns EPERM for a child that is exiting but not yet
+  # waitable. The race is narrow (about one run in twenty before the fix), so
+  # the case that meets it is repeated. Linux never returns that error.
+  if :os.type() != {:unix, :darwin}, do: @tag(skip: "the exiting-child EPERM is macOS only")
+  @tag timeout: 120_000
+  test "a child that exits as cleanup signals it is still confirmed", %{directory: directory} do
+    vendor = compile!(directory, "vendor_fixture.c")
+    assert {:ok, helper} = NativeBackend.helper_path()
+    name = "BrokerTests.test_targeted_group_absence_does_not_claim_escaped_descendant_cleanup"
+
+    for _ <- 1..60 do
+      {output, status} =
+        System.cmd("python3", ["-B", Path.join(@native, "test_native_protocol.py"), name],
+          env: [{"ARBOR_RPC_HELPER", helper}, {"ARBOR_RPC_VENDOR_FIXTURE", vendor}],
+          stderr_to_stdout: true
+        )
+
+      assert status == 0, output
+    end
+  end
+
   if is_nil(System.find_executable("python3")), do: @tag(skip: "python3 is unavailable")
 
   # Malformed, stale and truncated owner commands against a sanitizer build of
