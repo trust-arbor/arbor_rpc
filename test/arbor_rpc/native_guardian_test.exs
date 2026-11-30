@@ -32,6 +32,38 @@ defmodule Arbor.RPC.NativeGuardianTest do
     assert {:error, _} = Subprocess.close(handle)
   end
 
+  # The 1 s heartbeat (and the output credit) are refused with :backpressure
+  # while a large write is still draining into the helper. That is transient:
+  # the command is retried, not treated as a lost helper.
+  test "control commands refused while a large write drains do not fail the child" do
+    size = 1_048_576
+
+    {:ok, handle} =
+      Subprocess.open(["/bin/sh", "-c", "cat > /dev/null"],
+        max_write_bytes: size,
+        max_pending_write_bytes: size * 2 + 65_536
+      )
+
+    on_exit(fn -> Subprocess.close(handle) end)
+    payload = :binary.copy("z", size)
+    # Long enough to span several heartbeats with the Port busy most of the time.
+    stop = System.monotonic_time(:millisecond) + 3_200
+
+    results =
+      Stream.repeatedly(fn -> Subprocess.write(handle, payload) end)
+      |> Enum.take_while(fn result ->
+        result in [:ok, {:error, :backpressure}] and System.monotonic_time(:millisecond) < stop
+      end)
+
+    assert System.monotonic_time(:millisecond) >= stop, "a write failed: the child was closed"
+    assert Enum.count(results, &(&1 == :ok)) > 10
+    assert Subprocess.connected?(handle)
+    assert :ok = Subprocess.close(handle)
+
+    assert {:ok, %Receipt{direct_child: :reaped, reason: nil}} =
+             Subprocess.cleanup_receipt(handle)
+  end
+
   test "immutable Actor write cap rejects forged facade limits and direct invalid writes" do
     {:ok, handle} = Subprocess.open(["/bin/cat"], max_write_bytes: 4)
     on_exit(fn -> Subprocess.close(handle) end)
