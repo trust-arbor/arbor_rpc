@@ -16,7 +16,9 @@ defmodule Arbor.RPC.Subprocess do
   native credit is not returned, and the child blocks on its output pipe until
   readers make room, so a burst larger than the queue is delivered complete. A
   reader that stops reading therefore stalls the child; bound that with the
-  application's own timeouts. An oversized frame or input chunk, or a frame
+  application's own timeouts. After the child exits, its remaining output is
+  kept while a reader keeps taking it and given up once the reader has been
+  idle for `:closed_retention`. An oversized frame or input chunk, or a frame
   larger than `:max_queue_bytes`, closes the child with an explicit error. One
   native raw-data credit bounds data delivered to the actor before framed
   admission; terminal/control packets have separately reserved capacity.
@@ -184,7 +186,8 @@ defmodule Arbor.RPC.Subprocess do
   @doc """
   Admits a bounded write without suspending on a busy native stdin queue.
 
-  Count/byte exhaustion or finite ledger contention returns `{:error, :backpressure}`.
+  Count/byte exhaustion returns `{:error, :backpressure}`, as can two callers
+  racing for the last credit.
   The per-write byte cap uses the Actor's immutable configuration; admitted
   iodata is detached before owner retention. The default original call deadline
   is `cleanup_timeout + 1000` ms and covers validation, admission, queueing and

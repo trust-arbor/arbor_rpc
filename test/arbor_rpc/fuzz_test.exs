@@ -16,6 +16,7 @@ defmodule Arbor.RPC.FuzzTest do
 
   test "the helper packet decoder never raises and never accepts a foreign token" do
     token = 0x0102030405060708
+    foreign = 0xF1F2F3F4F5F6F7F8
 
     valid = [
       <<2, ?D, token::64, 1::64, "data">>,
@@ -32,8 +33,9 @@ defmodule Arbor.RPC.FuzzTest do
       assert match?({:ok, _event}, NativeProtocol.decode(packet, token)) or
                match?({:error, _reason}, NativeProtocol.decode(packet, token))
 
-      # Whatever the bytes, a packet is never an event for another child.
-      refute match?({:ok, _event}, NativeProtocol.decode(packet, token + 1)),
+      # Whatever the bytes, a packet is never an event for another child. No
+      # single-byte mutation turns the token into this one.
+      refute match?({:ok, _event}, NativeProtocol.decode(packet, foreign)),
              "accepted #{inspect(packet)} for a foreign token"
 
       assert match?({:ok, {:started, _, _, _, _, _}}, NativeProtocol.decode(packet, nil)) or
@@ -49,26 +51,26 @@ defmodule Arbor.RPC.FuzzTest do
       {complete, [remainder]} = Enum.split(parts, -1)
       first_oversized = Enum.find_index(parts, &(byte_size(&1) > limit))
 
+      collect = fn frame, frames -> {:ok, [frame | frames]} end
+
       result =
         Enum.reduce_while(chunks(stream), {Framing.new(max_frame_bytes: limit), []}, fn chunk,
                                                                                         {decoder,
                                                                                          frames} ->
-          case Framing.push(decoder, chunk) do
-            {:ok, new, decoder} -> {:cont, {decoder, frames ++ new}}
-            {:error, :frame_too_large} -> {:halt, {:error, frames}}
+          case Framing.reduce(decoder, chunk, frames, collect) do
+            {:ok, frames, decoder} -> {:cont, {decoder, frames}}
+            {:error, :frame_too_large, frames, _decoder} -> {:halt, {:error, frames}}
           end
         end)
 
       case {first_oversized, result} do
         {nil, {decoder, frames}} ->
-          assert frames == complete
+          assert Enum.reverse(frames) == complete
           assert Framing.remainder(decoder) == remainder
 
         {index, {:error, frames}} ->
-          # Every frame before the oversized one was delivered or still due;
-          # none after it and none altered.
-          assert frames == Enum.take(complete, length(frames))
-          assert length(frames) <= index
+          # Exactly the frames before the oversized one, unaltered.
+          assert Enum.reverse(frames) == Enum.take(complete, index)
 
         {index, {_decoder, _frames}} ->
           flunk("frame #{index} exceeds #{limit} bytes but was accepted")

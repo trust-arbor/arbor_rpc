@@ -134,7 +134,9 @@ bytes an owner does not control: helper packets, child output frames and
 JSON-RPC messages.
 
 `test/arbor_rpc/subprocess_performance_test.exs` holds order-of-magnitude
-guards that fail only on a structural regression. For numbers, run
+guards that fail only on a structural regression. They are wall-clock bounds,
+so they are excluded from the default run and do not gate CI: run
+`mix test --only performance` on an idle machine before a release. For numbers, run
 `mix run scripts/bench_subprocess.exs` on an idle machine and compare runs on
 that machine only.
 

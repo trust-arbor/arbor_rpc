@@ -233,9 +233,10 @@ class Case:
             cutoff = time.monotonic() + 3
             while alive(self.pid) and time.monotonic() < cutoff:
                 time.sleep(0.01)
-            if alive(self.pid) and "R" in self.kinds:
-                # Only a confirmed receipt promises the direct child is gone.
-                raise Failure(f"child {self.pid} outlived the helper")
+            if alive(self.pid) and self.proc.returncode == 0:
+                # Status 0 means the helper observed its child's exit, whether
+                # or not a receipt could still be delivered to the owner.
+                raise Failure(f"child {self.pid} outlived a helper that observed its exit")
         finally:
             if self.proc.poll() is None:
                 self.proc.kill()

@@ -177,8 +177,14 @@ or `:max_queue_bytes` (4 MiB) arrives complete and in order. Before
 `:queue_byte_limit`. A consumer that stops reading now stalls the child instead
 of failing it; use your protocol's request timeouts to notice. Oversized frames
 and input chunks, and a frame larger than `:max_queue_bytes`, retain their
-explicit errors and accepted prefix frames. An abandoned drain expires after
-`:closed_retention` (5 seconds).
+explicit errors and accepted prefix frames.
+
+Once a child has exited, its remaining output stays collectible for as long as
+a reader keeps taking it. A drain expires only when the reader has been idle
+for `:closed_retention` (5 seconds): queued frames then report
+`{:drain_timeout, reason}`, and output still held outside a full queue reports
+`{:final_output_unconfirmed, status}`. Before `1.0.0-rc.5` these limits ran
+from the child's exit, whether or not a reader was still collecting.
 
 Supported writes reserve aggregate count/byte credit before owner retention or
 mailbox entry. Defaults are `max_pending_writes: 64` and
@@ -186,8 +192,8 @@ mailbox entry. Defaults are `max_pending_writes: 64` and
 `max_write_bytes: 1_048_576` per write. Valid iodata is detached after the logical
 size check; small subbinaries cannot retain large backing binaries in the
 ledger. A coalesced payload-free wake and one maintenance timer replace
-per-caller payload messages. Busy capacity or finite CAS contention returns
-`{:error, :backpressure}`. The Actor's immutable configuration also applies to
+per-caller payload messages. Busy capacity returns `{:error, :backpressure}`,
+as can two callers racing for the last credit. The Actor's immutable configuration also applies to
 `Subprocess.call(handle, {:write, data}, timeout)`; forged facade limits cannot
 raise it. Arbitrary raw same-VM sends/private Actor calls remain outside this
 supported mailbox boundary.
@@ -215,7 +221,7 @@ helper stdin admission, not vendor consumption: admitted bytes can reach stdin
 later. The separate single native command packet and helper stdin queue are
 bounded by the per-write cap. Kernel pipes, OTP Port-driver allocation,
 caller-owned input/mailboxes and application-retained output are outside these
-counters. Iodata traversal/materialization and whole-row ETS CAS work are
+counters. Iodata traversal/materialization and ledger bookkeeping are
 cooperative, not a hard per-call CPU/RSS guarantee. Broader platform, blocked
 write/reaping and total-memory measurement remain release gates.
 

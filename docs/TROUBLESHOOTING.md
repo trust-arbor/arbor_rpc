@@ -48,7 +48,7 @@ have identical lookup behavior. Avoid logging secrets or whole environments.
 |---|---|
 | `:invalid_owner` | The lifetime owner must be a live local PID. Capture a persistent owner before opening from a temporary Task. |
 | `:invalid_iodata` / `:write_too_large` | Use valid iodata within `max_write_bytes`; invalid input is rejected before native submission. |
-| `:backpressure` | Write count/byte capacity, finite admission contention or the native queue prevented admission. Keep the producer queue bounded; do not turn this into an unbounded retry loop. |
+| `:backpressure` | Write count/byte capacity, two callers racing for the last credit, or the native queue prevented admission. Keep the producer queue bounded; do not turn this into an unbounded retry loop. |
 | `:timeout` | The original write/read/capture cutoff elapsed. A write timeout does not establish that a started physical write was cancelled. Retain the outcome and follow your protocol's recovery policy. |
 | `{:closed, reason, remainder}` | The output stream terminated after its admitted frames. Decide whether the unfinished bytes form a valid final protocol message. |
 | `:frame_too_large`, `:queue_byte_limit`, `:input_chunk_too_large`, `:mailbox_pressure` | A configured output bound was reached: one frame exceeded `:max_frame_bytes` or the whole `:max_queue_bytes`, or the Actor's mailbox filled. A full frame queue is not an error; it holds the child back until frames are read. Investigate the producer and configured workload before changing limits. |

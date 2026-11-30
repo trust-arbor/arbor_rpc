@@ -78,14 +78,10 @@ defmodule Arbor.RPC.Subprocess.WriteAdmissionTest do
       byte_size(second_payload) +
         :erlang.external_size({second_token, %{second | bytes: 9_223_372_036_854_775_807}})
 
-    budget = WriteAdmission.budget(table)
-    :atomics.put(budget, 1, 2)
-    :atomics.put(budget, 2, first_bytes + second_bytes)
-
     true =
       :ets.insert(table, [
-        {first_token, %{first | data: first_payload, bytes: first_bytes}},
-        {second_token, %{second | bytes: second_bytes}}
+        {first_token, first_bytes, %{first | data: first_payload, bytes: first_bytes}},
+        {second_token, second_bytes, %{second | bytes: second_bytes}}
       ])
 
     try do
@@ -96,13 +92,17 @@ defmodule Arbor.RPC.Subprocess.WriteAdmissionTest do
         case token do
           ^first_token ->
             assert data == first_payload
-            [{^second_token, unpublished}] = :ets.lookup(table, second_token)
+            [{^second_token, ^second_bytes, unpublished}] = :ets.lookup(table, second_token)
             assert unpublished.data == nil
             assert unpublished.phase == second_phase
             assert unpublished.deadline == deadline
             assert unpublished.producer == self()
 
-            true = :ets.insert(table, {second_token, %{unpublished | data: second_payload}})
+            true =
+              :ets.insert(
+                table,
+                {second_token, second_bytes, %{unpublished | data: second_payload}}
+              )
 
             assert :atomics.compare_exchange(second_phase, 1, -1, 0) == :ok
 
@@ -450,6 +450,33 @@ defmodule Arbor.RPC.Subprocess.WriteAdmissionTest do
     assert :ok = Subprocess.write(sibling, "unrelated\n")
     assert {:ok, "unrelated"} = FramedStream.next(sibling, 1000)
     close_proven(sibling)
+  end
+
+  # The pending count and bytes are the rows, so a producer killed at any
+  # point leaves nothing that maintenance cannot remove.
+  test "producers killed at arbitrary points cannot leak write credit" do
+    {:ok, handle} = Subprocess.open(["/bin/sh", "-c", "cat > /dev/null"], max_pending_writes: 4)
+    {_actor, _guardian, table} = addresses(handle)
+    payload = :binary.copy("k", 4_096)
+
+    for round <- 1..300 do
+      producers =
+        for _ <- 1..8 do
+          spawn(fn ->
+            Stream.repeatedly(fn -> Subprocess.write(handle, payload) end) |> Stream.run()
+          end)
+        end
+
+      # A different point in the write path each round.
+      for _ <- 1..rem(round * 37, 400), do: :erlang.yield()
+      Enum.each(producers, &Process.exit(&1, :kill))
+    end
+
+    eventually(fn -> WriteAdmission.stats(table).pending_writes == 0 end)
+    assert %{pending_writes: 0, pending_write_bytes: 0} = WriteAdmission.stats(table)
+    assert WriteAdmission.entries(table) == []
+    for _ <- 1..4, do: assert(:ok = Subprocess.write(handle, payload))
+    close_proven(handle)
   end
 
   test "closed and foreign-generation handles cannot acquire a fresh write ledger" do

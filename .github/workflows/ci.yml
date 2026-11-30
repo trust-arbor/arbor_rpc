@@ -46,6 +46,9 @@ jobs:
         run: MIX_ENV=dev mix docs --warnings-as-errors
       - run: MIX_ENV=test mix deps.compile
       - run: mix test --warnings-as-errors --no-deps-check
+      - name: Performance guards (wall-clock bounds, not gating)
+        continue-on-error: true
+        run: mix test --only performance --no-deps-check
       - run: elixir scripts/check_boundaries.exs
       - name: Build the publishable manifest without workspace overrides
         run: mix hex.build

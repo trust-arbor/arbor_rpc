@@ -62,6 +62,7 @@ defmodule Arbor.RPC.Subprocess.Actor do
          consumer_monitor: nil,
          window: 0,
          closed: nil,
+         closed_timer: nil,
          held: nil,
          terminal_sent: false,
          cleanup_result: :ok
@@ -221,7 +222,12 @@ defmodule Arbor.RPC.Subprocess.Actor do
 
         reply(
           {:ok, frame},
-          %{state | queue: queue, count: state.count - 1, bytes: state.bytes - byte_size(frame)}
+          drained(%{
+            state
+            | queue: queue,
+              count: state.count - 1,
+              bytes: state.bytes - byte_size(frame)
+          })
         )
 
       state.waiter_count >= state.limits.max_waiters ->
@@ -285,7 +291,7 @@ defmodule Arbor.RPC.Subprocess.Actor do
       true ->
         {bytes, inflight} = Map.pop(state.inflight, token)
         state = %{state | inflight: inflight, count: state.count - 1, bytes: state.bytes - bytes}
-        reply(:ok, state)
+        reply(:ok, drained(state))
     end
   end
 
@@ -332,12 +338,15 @@ defmodule Arbor.RPC.Subprocess.Actor do
     noreply(remove_waiters(state, &(&1.token == token), {:error, :timeout}))
   end
 
-  def handle_info(:closed_timeout, state) do
+  def handle_info({:closed_timeout, ref}, %{closed_timer: {ref, _timer}} = state) do
     reason = if state.count > 0, do: {:drain_timeout, state.closed}, else: state.closed
     state = %{state | closed: reason} |> terminal_now()
     result = {:closed, reason, Framing.remainder(state.decoder)}
     {:stop, :normal, reply_all_waiters(state, result)}
   end
+
+  # A limit that a reader's progress has since replaced.
+  def handle_info({:closed_timeout, _ref}, state), do: {:noreply, state}
 
   def handle_info({:DOWN, monitor, :process, _pid, _reason}, %{owner_monitor: monitor} = state) do
     state = state |> close(:owner_down) |> terminal_now()
@@ -442,7 +451,15 @@ defmodule Arbor.RPC.Subprocess.Actor do
     case state do
       %{held: {sequence, data}, closed: nil, terminal_sent: false} ->
         resumed = admit(state, sequence, data)
-        if resumed.held == state.held, do: resumed, else: settle(resumed)
+
+        if resumed.held == state.held do
+          resumed
+        else
+          # Tells the Guardian a reader is still collecting this output, so
+          # an exited child's remaining bytes are not given up as abandoned.
+          Guardian.progress(state.guardian, state.generation)
+          settle(resumed)
+        end
 
       _ ->
         state
@@ -492,14 +509,16 @@ defmodule Arbor.RPC.Subprocess.Actor do
       {{:value, {frame, _received_at}}, queue} ->
         release(waiter, {:ok, frame})
 
-        deliver(%{
-          state
-          | queue: queue,
-            count: state.count - 1,
-            bytes: state.bytes - byte_size(frame),
-            waiters: waiters,
-            waiter_count: state.waiter_count - 1
-        })
+        deliver(
+          drained(%{
+            state
+            | queue: queue,
+              count: state.count - 1,
+              bytes: state.bytes - byte_size(frame),
+              waiters: waiters,
+              waiter_count: state.waiter_count - 1
+          })
+        )
 
       {:empty, _queue} when state.closed != nil ->
         result = {:closed, state.closed, Framing.remainder(state.decoder)}
@@ -561,10 +580,24 @@ defmodule Arbor.RPC.Subprocess.Actor do
     timeout = state.limits.cleanup_timeout + 200
     result = Guardian.close(state.guardian, state.generation, timeout, mode)
     reason = if result == :ok, do: reason, else: {:cleanup_failed, reason, result}
-    Process.send_after(self(), :closed_timeout, state.limits.closed_retention)
     # A closed stream takes no more input; bytes still held are not delivered.
-    %{state | closed: reason, cleanup_result: result, held: nil}
+    arm_closed(%{state | closed: reason, cleanup_result: result, held: nil})
   end
+
+  # Frames admitted before the close are kept until the reader has been idle
+  # for `closed_retention`; each frame it takes restarts that limit.
+  defp arm_closed(state) do
+    ref = make_ref()
+    timer = Process.send_after(self(), {:closed_timeout, ref}, state.limits.closed_retention)
+    %{state | closed_timer: {ref, timer}}
+  end
+
+  defp drained(%{closed_timer: {_ref, timer}} = state) do
+    Process.cancel_timer(timer)
+    arm_closed(state)
+  end
+
+  defp drained(state), do: state
 
   defp terminal_now(%{consumer: consumer, terminal_sent: false} = state)
        when consumer != nil do

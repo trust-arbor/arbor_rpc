@@ -17,15 +17,22 @@
   `Subprocess.capture/2` with a small `:max_queue_frames` succeeds instead of
   failing. A consumer that stops reading now stalls the child instead of
   failing it, so rely on your protocol's request timeouts to notice.
+- **Behaviour change:** an exited child's remaining output is kept for as long
+  as a reader keeps collecting it. The limits that end a drain
+  (`:closed_retention`, and the helper's and the receipt's retention) ran from
+  the child's exit; each frame taken or acknowledged now restarts them, so
+  they end only a drain whose reader has been idle that long. With output
+  held outside a full queue, an idle reader gets
+  `{:final_output_unconfirmed, status}` as before.
 - Performance: concurrent `Subprocess.write/2` callers no longer contend on one
-  shared ETS row. Each pending write is its own row and the count and byte
-  budget is an atomics array; a drain that stops at its 32-write or 5 ms bound
-  is continued in the Actor's next turn rather than at the 25 ms maintenance
-  tick. On one machine, 64 processes writing at once went from about 108 ms to
-  about 5 ms per round, and 8 sustained writers from about 14,000 to about
-  21,000 writes per second. A burst no longer returns a spurious
-  `:backpressure` from retry exhaustion; a reservation racing for the last
-  credit can still be refused.
+  shared ETS row. Each pending write is its own row, and the pending count and
+  bytes are those rows, so a caller killed at any point cannot leak credit. A
+  drain that stops at its 32-write or 5 ms bound is continued in the Actor's
+  next turn rather than at the 25 ms maintenance tick, and writes still being
+  published no longer take up that bound. On one machine, 64 processes writing
+  at once went from about 108 ms to about 4 ms per round. A burst no longer
+  returns `:backpressure` from compare-and-swap retry exhaustion; callers
+  racing for the last credit can still be refused.
 - Fix (macOS): a child that exits at the moment cleanup signals it no longer
   leaves an unconfirmed receipt. `kill` returns `EPERM` for a child that is
   exiting but not yet waitable, which the helper took as lost ownership. It
@@ -39,13 +46,16 @@
   `:max_write_bytes`, closed the child within about a second. A refused
   heartbeat is now kept and retried when the write is acknowledged and every
   25 ms. As a precaution, output credit and close commands are retried the
-  same way; no failure of those was reproduced. A helper that refuses commands
-  for 5 seconds, its owner lease, is still failed with `:backpressure`.
+  same way; no failure of those was reproduced. The guardian's limit on
+  cleanup now starts when the helper takes the close, not while the close is
+  waiting. A helper that refuses commands for 5 seconds, its owner lease, is
+  still failed with `:backpressure`.
 - The native helper is compiled with `-fstack-protector-strong` and
   `-D_FORTIFY_SOURCE=2`.
 - Tests: seeded protocol fuzzing of the helper under the address and
   undefined-behaviour sanitizers, seeded fuzzing of the packet, frame and
-  JSON-RPC parsers, and order-of-magnitude performance guards. See
+  JSON-RPC parsers, and opt-in order-of-magnitude performance guards
+  (`mix test --only performance`). See
   [Development](docs/DEVELOPMENT.md#fuzzing-and-benchmarks).
 - Docs: `Arbor.RPC.JSONRPC`, `StdioFraming`, `PortEnvironment` and `LogSummary`
   have module documentation.

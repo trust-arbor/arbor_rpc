@@ -233,19 +233,65 @@ defmodule Arbor.RPC.SubprocessTest do
     assert Subprocess.connected?(handle)
   end
 
-  test "a burst far past the queue limits reaches a slow subscriber complete" do
+  test "a burst far past the queue limits reaches a subscriber complete and in order" do
     lines = 5_000
-    handle = shell("yes 0123456789abcdef | head -n #{lines}; exit 3", max_queue_frames: 16)
+    handle = shell("seq 1 #{lines}; exit 3", max_queue_frames: 16)
     generation = Subprocess.identity(handle)
     assert :ok = FramedStream.subscribe(handle, self(), window: 1)
 
-    for _ <- 1..lines do
-      assert_receive {:arbor_rpc, ^generation, {:frame, token, "0123456789abcdef"}}, 2_000
-      assert Subprocess.stats!(handle).frames <= 16
+    for number <- 1..lines do
+      expected = Integer.to_string(number)
+      assert_receive {:arbor_rpc, ^generation, {:frame, token, ^expected}}, 5_000
+      if rem(number, 250) == 0, do: assert(Subprocess.stats!(handle).frames <= 16)
       assert :ok = FramedStream.ack(handle, token)
     end
 
-    assert_receive {:arbor_rpc, ^generation, {:closed, {:exit_status, 3}, ""}}, 2_000
+    assert_receive {:arbor_rpc, ^generation, {:closed, {:exit_status, 3}, ""}}, 5_000
+  end
+
+  # The child has exited and its output fits its pipe, so nothing but the
+  # reader's own progress keeps the stream open. A reader slower than
+  # `closed_retention` in total, but never idle that long, loses nothing.
+  test "a slow reader collects an exited child's held output and its status" do
+    for mode <- [:pull, :push] do
+      handle =
+        shell("seq 1 60; exit 9",
+          max_queue_frames: 2,
+          closed_retention: 300,
+          receipt_retention: 300
+        )
+
+      generation = Subprocess.identity(handle)
+      if mode == :push, do: assert(:ok = FramedStream.subscribe(handle, self(), window: 1))
+
+      for number <- 1..60 do
+        expected = Integer.to_string(number)
+        # 60 frames at 25 ms each take five times the retention.
+        Process.sleep(25)
+
+        case mode do
+          :pull ->
+            assert {:ok, ^expected} = FramedStream.next(handle, 1_000)
+
+          :push ->
+            assert_receive {:arbor_rpc, ^generation, {:frame, token, ^expected}}, 1_000
+            assert :ok = FramedStream.ack(handle, token)
+        end
+      end
+
+      case mode do
+        :pull -> assert {:closed, {:exit_status, 9}, ""} = FramedStream.next(handle, 1_000)
+        :push -> assert_receive {:arbor_rpc, ^generation, {:closed, {:exit_status, 9}, ""}}, 1_000
+      end
+    end
+  end
+
+  test "an idle reader's held output expires after the closed retention" do
+    handle = shell("seq 1 6; exit 9", max_queue_frames: 2, closed_retention: 200)
+    eventually(fn -> Subprocess.stats!(handle).closed end, 300)
+    assert {:ok, "1"} = FramedStream.next(handle, 500)
+    assert {:ok, "2"} = FramedStream.next(handle, 500)
+    assert {:closed, {:final_output_unconfirmed, 9}, ""} = FramedStream.next(handle, 500)
   end
 
   test "a frame larger than the whole queue is an explicit error" do

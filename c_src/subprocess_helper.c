@@ -237,6 +237,14 @@ static void advance_cleanup(struct broker *b) {
   if (b->observed && (!b->group || b->killed)) finish(b, true);
   else if (now >= b->cleanup_at) finish(b, false);
 }
+/* After cleanup the helper stays for the retention period so the owner can
+ * collect the child's remaining output. An owner that is still collecting it
+ * (a returned credit, or a heartbeat) restarts that period; a silent owner
+ * does not, so the helper still retires on its own. */
+static void still_draining(struct broker *b) {
+  if (b->finished && b->probe_complete && b->child_out >= 0)
+    b->retire_at = now_ms() + b->retention_ms;
+}
 static void write_reply(struct broker *b, uint64_t sequence, unsigned char result) {
   unsigned char body[17]; put64(body, b->token); put64(body + 8, sequence); body[16] = result;
   if (!queue_packet(b, 'W', body, sizeof(body))) { b->disconnected = true; begin_cleanup(b, false); }
@@ -257,13 +265,15 @@ static void handle_command(struct broker *b, const unsigned char *body, size_t s
   }
   if (type == 'H' && size == 10) {
     if (!b->closing) b->lease_at = now_ms() + b->lease_ms;
+    else still_draining(b);
     return;
   }
   if (type == 'A' && size == 18 && b->credit == 0) {
     uint64_t sequence = get64(body + 10);
     if ((!b->credit_started && sequence == 0) ||
         (sequence == b->data_sequence && sequence > b->acknowledged_sequence)) {
-      b->credit_started = true; b->acknowledged_sequence = sequence; b->credit = 1; return;
+      b->credit_started = true; b->acknowledged_sequence = sequence; b->credit = 1;
+      still_draining(b); return;
     }
     rejection(b, 4); begin_cleanup(b, false); return;
   }

@@ -38,6 +38,8 @@ defmodule Arbor.RPC.NativeHelperCTest do
     assert status == 0, output
   end
 
+  if is_nil(System.find_executable("python3")), do: @tag(skip: "python3 is unavailable")
+
   # Malformed, stale and truncated owner commands against a sanitizer build of
   # the shipped helper. ARBOR_RPC_FUZZ_CASES and ARBOR_RPC_FUZZ_SEED widen it.
   test "seeded protocol fuzzing finds no crash, leak of raw data or surviving child", %{
@@ -64,11 +66,14 @@ defmodule Arbor.RPC.NativeHelperCTest do
       ~w(-std=c17 -O1 -g -Wall -Wextra -pedantic -fsanitize=address,undefined) ++
         ~w(-fno-sanitize-recover=all -fno-omit-frame-pointer)
 
-    case System.cmd("cc", flags ++ [source, "-o", binary], stderr_to_stdout: true) do
-      {_output, 0} ->
-        binary
+    compiler = System.find_executable(System.get_env("CC") || "cc")
 
-      {_output, _status} ->
+    with true <- is_binary(compiler),
+         {_output, 0} <-
+           System.cmd(compiler, flags ++ [source, "-o", binary], stderr_to_stdout: true) do
+      binary
+    else
+      _no_compiler_or_no_sanitizer ->
         {:ok, installed} = NativeBackend.helper_path()
         installed
     end

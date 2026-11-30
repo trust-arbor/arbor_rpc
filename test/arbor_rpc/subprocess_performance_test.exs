@@ -3,7 +3,12 @@ defmodule Arbor.RPC.SubprocessPerformanceTest do
   # the path takes on an idle machine, so only a structural regression (a
   # stalled drain, a lost wake, per-write contention) fails it. Measure with
   # `mix run scripts/bench_subprocess.exs`.
+  #
+  # Wall-clock bounds do not belong in a gating run on a shared runner, so
+  # these are excluded by default: `mix test --only performance`.
   use ExUnit.Case, async: false
+
+  @moduletag :performance
 
   alias Arbor.RPC.{FramedStream, Subprocess}
 

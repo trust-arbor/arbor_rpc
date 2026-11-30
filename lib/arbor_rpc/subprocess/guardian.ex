@@ -41,6 +41,9 @@ defmodule Arbor.RPC.Subprocess.Guardian do
   def ack(pid, generation, sequence),
     do: GenServer.cast(pid, {generation, self(), {:ack, sequence}})
 
+  # The Actor framed held output: a reader is still draining an exited child.
+  def progress(pid, generation), do: GenServer.cast(pid, {generation, self(), :progress})
+
   defp call(pid, generation, request, timeout) do
     GenServer.call(pid, {generation, request}, timeout)
   catch
@@ -90,7 +93,9 @@ defmodule Arbor.RPC.Subprocess.Guardian do
          completion_timer: nil,
          deferred: [],
          deferred_since: nil,
-         retry_timer: nil
+         retry_timer: nil,
+         cleanup_timer: nil,
+         progress_at: nil
        }, {:continue, :credit}}
     else
       {:error, reason} -> {:stop, reason}
@@ -224,7 +229,12 @@ defmodule Arbor.RPC.Subprocess.Guardian do
       when generation == state.generation and actor == state.actor and sequence == state.chunk and
              is_integer(sequence) and sequence > 0 do
     state = control(%{state | chunk: nil}, :credit, sequence)
-    {:noreply, terminal(state)}
+    {:noreply, state |> extend_drain(false) |> terminal()}
+  end
+
+  def handle_cast({generation, actor, :progress}, state)
+      when generation == state.generation and actor == state.actor do
+    {:noreply, extend_drain(state, true)}
   end
 
   def handle_cast(_message, state), do: {:noreply, state}
@@ -271,21 +281,34 @@ defmodule Arbor.RPC.Subprocess.Guardian do
     {:noreply, begin_cleanup(%{state | write: nil}, :prompt)}
   end
 
-  def handle_info(:retry_control, state),
+  def handle_info({:retry_control, ref}, %{retry_timer: {ref, _timer}} = state),
     do: {:noreply, terminal(flush_deferred(%{state | retry_timer: nil}))}
+
+  # A retry that was cancelled after its message was already queued.
+  def handle_info({:retry_control, _stale}, state), do: {:noreply, state}
 
   def handle_info(:cleanup_timeout, %{receipt: nil} = state),
     do: {:noreply, terminal(fail(state, :cleanup_timeout))}
 
+  # While a reader is still draining an exited child's output, the receipt
+  # and the helper stay; the drain's own inactivity limit ends that.
+  def handle_info(:receipt_expired, %{terminal_sent: false, vendor_status: status} = state)
+      when not is_nil(status) do
+    Process.send_after(self(), :receipt_expired, state.limits.receipt_retention)
+    {:noreply, state}
+  end
+
   def handle_info(:receipt_expired, state), do: {:stop, :normal, state}
 
-  def handle_info(:final_output_timeout, %{terminal_sent: true} = state), do: {:noreply, state}
-
-  def handle_info(:final_output_timeout, state) do
+  def handle_info({:final_output_timeout, ref}, %{completion_timer: {ref, _timer}} = state)
+      when not state.terminal_sent do
     send_event(state, {:closed, {:final_output_unconfirmed, state.vendor_status}})
     command(state, :quit)
     {:noreply, %{state | terminal_sent: true}}
   end
+
+  # Terminal already sent, or a limit that progress has since replaced.
+  def handle_info({:final_output_timeout, _ref}, state), do: {:noreply, state}
 
   def handle_info({:DOWN, monitor, :process, _pid, _reason}, state)
       when monitor == state.actor_monitor or monitor == state.owner_monitor do
@@ -301,8 +324,7 @@ defmodule Arbor.RPC.Subprocess.Guardian do
   end
 
   defp event({:vendor_exit, status}, %{vendor_status: nil} = state) do
-    timer = Process.send_after(self(), :final_output_timeout, state.limits.closed_retention)
-    begin_cleanup(%{state | vendor_status: status, completion_timer: timer})
+    begin_cleanup(arm_completion(%{state | vendor_status: status}))
   end
 
   defp event(:stdout_eof, state), do: %{state | stdout_eof: true}
@@ -351,8 +373,6 @@ defmodule Arbor.RPC.Subprocess.Guardian do
   defp begin_cleanup(%{closing: true} = state, _mode), do: state
 
   defp begin_cleanup(state, mode) do
-    Process.send_after(self(), :cleanup_timeout, state.limits.cleanup_timeout + 100)
-
     control(%{state | closing: true}, if(mode == :prompt, do: :close_now, else: :close))
   end
 
@@ -397,7 +417,7 @@ defmodule Arbor.RPC.Subprocess.Guardian do
 
       state.vendor_status != nil and state.stdout_eof and state.chunk == nil and
           state.receipt != nil ->
-        if state.completion_timer, do: Process.cancel_timer(state.completion_timer)
+        state = cancel_completion(state)
         send_event(state, {:closed, {:exit_status, state.vendor_status}})
         command(state, :quit)
         %{state | terminal_sent: true}
@@ -416,13 +436,59 @@ defmodule Arbor.RPC.Subprocess.Guardian do
 
   defp control(%{deferred: []} = state, type, sequence) do
     case command(state, type, sequence) do
-      :ok -> state
+      :ok -> sent(state, type)
       {:error, :backpressure} -> defer(state, type, sequence)
       {:error, reason} -> fail(state, reason)
     end
   end
 
   defp control(state, type, sequence), do: state |> defer(type, sequence) |> flush_deferred()
+
+  # The helper's cleanup budget starts when it takes the close, so the
+  # Guardian's limit on it starts then too, not while the close is deferred.
+  defp sent(%{cleanup_timer: nil, receipt: nil} = state, type)
+       when type in [:close, :close_now] do
+    timer = Process.send_after(self(), :cleanup_timeout, state.limits.cleanup_timeout + 100)
+    %{state | cleanup_timer: timer}
+  end
+
+  defp sent(state, _type), do: state
+
+  # The output of an exited child is collected until the reader has been idle
+  # for `closed_retention`. Each returned credit, and each report that held
+  # output was framed, restarts that limit and keeps the helper from retiring.
+  defp arm_completion(state) do
+    ref = make_ref()
+
+    timer =
+      Process.send_after(self(), {:final_output_timeout, ref}, state.limits.closed_retention)
+
+    %{state | completion_timer: {ref, timer}}
+  end
+
+  defp cancel_completion(%{completion_timer: nil} = state), do: state
+
+  defp cancel_completion(%{completion_timer: {_ref, timer}} = state) do
+    Process.cancel_timer(timer)
+    %{state | completion_timer: nil}
+  end
+
+  defp extend_drain(%{vendor_status: status, terminal_sent: false} = state, tell_helper?)
+       when not is_nil(status) do
+    state = state |> cancel_completion() |> arm_completion()
+    interval = max(div(state.limits.closed_retention, 4), 1)
+
+    # A credit extends the helper's retention by itself; other progress is
+    # reported with a heartbeat, at most a few times per retention period.
+    if tell_helper? and (state.progress_at == nil or now() - state.progress_at >= interval) do
+      command(state, :heartbeat)
+      %{state | progress_at: now()}
+    else
+      state
+    end
+  end
+
+  defp extend_drain(state, _tell_helper?), do: state
 
   # One entry per command type bounds the list; a newer command replaces an
   # older one of its type, and a prompt close replaces an orderly one.
@@ -444,7 +510,7 @@ defmodule Arbor.RPC.Subprocess.Guardian do
   defp flush_deferred(%{deferred: [{type, sequence} | rest]} = state) do
     case command(state, type, sequence) do
       :ok ->
-        flush_deferred(%{state | deferred: rest})
+        flush_deferred(sent(%{state | deferred: rest}, type))
 
       {:error, :backpressure} ->
         if now() - state.deferred_since >= @control_stall_ms,
@@ -461,15 +527,18 @@ defmodule Arbor.RPC.Subprocess.Guardian do
   defp abandon_deferred(state, reason),
     do: fail(disarm_retry(%{state | deferred: [], deferred_since: nil}), reason)
 
-  defp arm_retry(%{retry_timer: nil} = state),
-    do: %{state | retry_timer: Process.send_after(self(), :retry_control, @control_retry_ms)}
+  defp arm_retry(%{retry_timer: nil} = state) do
+    ref = make_ref()
+    timer = Process.send_after(self(), {:retry_control, ref}, @control_retry_ms)
+    %{state | retry_timer: {ref, timer}}
+  end
 
   defp arm_retry(state), do: state
 
   defp disarm_retry(%{retry_timer: nil} = state), do: state
 
-  defp disarm_retry(state) do
-    Process.cancel_timer(state.retry_timer)
+  defp disarm_retry(%{retry_timer: {_ref, timer}} = state) do
+    Process.cancel_timer(timer)
     %{state | retry_timer: nil}
   end
 
