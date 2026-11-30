@@ -113,8 +113,8 @@ Cleanup closes the child's stdin first. TERM follows only if the child outlives
 `:eof_grace` (250 ms), and KILL follows `:term_grace` (100 ms), all within
 `:cleanup_timeout` (500 ms). A child that exits on EOF, as MCP and ACP servers
 should, is never signalled. In group mode, once the leader has exited, the rest
-of its group is signalled without the EOF grace. A stream failure (frame, queue
-or mailbox pressure, a helper protocol error) also skips the EOF grace, so the
+of its group is signalled without the EOF grace. A stream failure (an oversized
+frame, mailbox pressure, a helper protocol error) also skips the EOF grace, so the
 error reaches readers promptly. KILL is always sent before the budget ends,
 even when the helper wakes late. An omitted `:eof_grace` shrinks
 to fit a smaller budget; `eof_grace: 0` restores immediate TERM.
@@ -167,9 +167,18 @@ Queued and unacknowledged frames share count/byte limits. A native data credit
 permits one chunk of at most 16 KiB before Actor framing admission. Cleanup and
 terminal/control packets have reserved finite capacity and progress without a
 returned data credit. Output remains collectible after observed vendor exit;
-EOF/final bytes, cleanup receipt and helper exit are separate events. Oversized
-frames, input chunks and queues retain their explicit errors and accepted prefix
-frames. An abandoned drain expires after `:closed_retention` (5 seconds).
+EOF/final bytes, cleanup receipt and helper exit are separate events.
+
+A full queue applies backpressure. The rest of the chunk waits, its credit is
+not returned, and the child blocks on its output pipe until a reader or an
+acknowledgement makes room, so a burst larger than `:max_queue_frames` (1024)
+or `:max_queue_bytes` (4 MiB) arrives complete and in order. Before
+`1.0.0-rc.5` such a burst closed the child with `:queue_frame_limit` or
+`:queue_byte_limit`. A consumer that stops reading now stalls the child instead
+of failing it; use your protocol's request timeouts to notice. Oversized frames
+and input chunks, and a frame larger than `:max_queue_bytes`, retain their
+explicit errors and accepted prefix frames. An abandoned drain expires after
+`:closed_retention` (5 seconds).
 
 Supported writes reserve aggregate count/byte credit before owner retention or
 mailbox entry. Defaults are `max_pending_writes: 64` and
@@ -216,7 +225,7 @@ write/reaping and total-memory measurement remain release gates.
 The capturing caller owns the child. Defaults are one 5-second read deadline and
 1 MiB of total output, including CR, LF, blank lines and unfinished EOF bytes.
 Nonzero vendor status is returned for caller interpretation. Byte overflow is
-`:output_too_large`; frame-count/mailbox pressure remains explicit. Truncated
+`:output_too_large`; mailbox pressure remains explicit. Truncated
 output is never successful. Known cleanup failure includes the original capture
 reason. Cleanup has a separate finite budget after read expiry, plus finite Actor
 scheduling allowance. PATH, isolation, environment overrides, cwd, stderr and

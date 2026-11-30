@@ -38,6 +38,42 @@ defmodule Arbor.RPC.NativeHelperCTest do
     assert status == 0, output
   end
 
+  # Malformed, stale and truncated owner commands against a sanitizer build of
+  # the shipped helper. ARBOR_RPC_FUZZ_CASES and ARBOR_RPC_FUZZ_SEED widen it.
+  test "seeded protocol fuzzing finds no crash, leak of raw data or surviving child", %{
+    directory: directory
+  } do
+    helper = sanitizer_helper(directory)
+
+    {output, status} =
+      System.cmd("python3", ["-B", Path.join(@native, "fuzz_native_protocol.py")],
+        env: [{"ARBOR_RPC_HELPER", helper}],
+        stderr_to_stdout: true
+      )
+
+    assert status == 0, output
+  end
+
+  # Address and undefined-behaviour sanitizers where the compiler has them;
+  # otherwise the installed helper, which still has to behave.
+  defp sanitizer_helper(directory) do
+    binary = Path.join(directory, "subprocess_helper_sanitized")
+    source = Path.expand("../../c_src/subprocess_helper.c", __DIR__)
+
+    flags =
+      ~w(-std=c17 -O1 -g -Wall -Wextra -pedantic -fsanitize=address,undefined) ++
+        ~w(-fno-sanitize-recover=all -fno-omit-frame-pointer)
+
+    case System.cmd("cc", flags ++ [source, "-o", binary], stderr_to_stdout: true) do
+      {_output, 0} ->
+        binary
+
+      {_output, _status} ->
+        {:ok, installed} = NativeBackend.helper_path()
+        installed
+    end
+  end
+
   defp compile!(directory, source) do
     binary = Path.join(directory, Path.rootname(source))
 

@@ -1,4 +1,4 @@
-/* Arbor RPC native subprocess helper. Protocol version 2; source-build draft.
+/* Arbor RPC native subprocess helper. Protocol version 2; built from source.
  * Protocol: big-endian uint32 packet length followed by version+type+payload.
  * Input I=stdin bytes, F=stdin EOF after admitted bytes drain, A=one output
  * credit, H=finite owner lease, C=cleanup, X=cleanup without the EOF grace,

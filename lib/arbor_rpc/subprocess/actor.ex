@@ -62,6 +62,7 @@ defmodule Arbor.RPC.Subprocess.Actor do
          consumer_monitor: nil,
          window: 0,
          closed: nil,
+         held: nil,
          terminal_sent: false,
          cleanup_result: :ok
        }}
@@ -218,8 +219,10 @@ defmodule Arbor.RPC.Subprocess.Actor do
       not :queue.is_empty(state.queue) ->
         {{:value, {frame, _received_at}}, queue} = :queue.out(state.queue)
 
-        {:reply, {:ok, frame},
-         %{state | queue: queue, count: state.count - 1, bytes: state.bytes - byte_size(frame)}}
+        reply(
+          {:ok, frame},
+          %{state | queue: queue, count: state.count - 1, bytes: state.bytes - byte_size(frame)}
+        )
 
       state.waiter_count >= state.limits.max_waiters ->
         {:reply, {:error, :waiter_limit}, state}
@@ -304,23 +307,15 @@ defmodule Arbor.RPC.Subprocess.Actor do
       ) do
     {:message_queue_len, mailbox} = Process.info(self(), :message_queue_len)
 
-    result =
-      cond do
-        mailbox > state.limits.max_mailbox_messages -> {:error, :mailbox_pressure}
-        byte_size(data) > state.limits.max_input_chunk_bytes -> {:error, :input_chunk_too_large}
-        true -> Framing.reduce(state.decoder, data, state, &enqueue/2)
-      end
+    cond do
+      mailbox > state.limits.max_mailbox_messages ->
+        noreply(close(state, :mailbox_pressure, :failure))
 
-    case result do
-      {:ok, state, decoder} ->
-        Guardian.ack(state.guardian, state.generation, sequence)
-        noreply(%{state | decoder: decoder})
+      byte_size(data) > state.limits.max_input_chunk_bytes ->
+        noreply(close(state, :input_chunk_too_large, :failure))
 
-      {:error, reason, state, decoder} ->
-        noreply(%{state | decoder: decoder} |> close(reason, :failure))
-
-      {:error, reason} ->
-        noreply(close(state, reason, :failure))
+      true ->
+        noreply(admit(state, sequence, data))
     end
   end
 
@@ -391,24 +386,66 @@ defmodule Arbor.RPC.Subprocess.Actor do
     :error, :badarg -> {:error, :invalid_iodata}
   end
 
-  defp enqueue(frame, state) do
+  # Frames a chunk's bytes into the queue. When the queue is full the rest of
+  # the chunk is held and its native credit is not returned, so the helper stops
+  # reading the child and the child waits on its pipe. `resume/1` takes the
+  # held bytes up again as readers make room. Held bytes are at most one chunk.
+  defp admit(state, sequence, data) do
+    carried = byte_size(Framing.remainder(state.decoder))
+
+    case Framing.reduce(state.decoder, data, {state, 0}, &enqueue/2) do
+      {:ok, {state, _framed}, decoder} ->
+        Guardian.ack(state.guardian, state.generation, sequence)
+        %{state | decoder: decoder, held: nil}
+
+      {:error, :queue_full, {state, framed}, decoder} ->
+        # The first frame taken included the bytes carried from earlier chunks.
+        used = max(framed - carried, 0)
+        rest = binary_part(data, used, byte_size(data) - used)
+        %{state | decoder: decoder, held: {sequence, rest}}
+
+      {:error, reason, {state, _framed}, decoder} ->
+        close(%{state | decoder: decoder}, reason, :failure)
+    end
+  end
+
+  defp enqueue(frame, {state, framed}) do
     bytes = byte_size(frame)
 
     cond do
       state.count + 1 > state.limits.max_queue_frames ->
-        {:error, :queue_frame_limit}
+        {:error, :queue_full}
+
+      # A frame that could never fit is a configuration error, not pressure.
+      state.bytes + bytes > state.limits.max_queue_bytes and state.count == 0 ->
+        {:error, :queue_byte_limit}
 
       state.bytes + bytes > state.limits.max_queue_bytes ->
-        {:error, :queue_byte_limit}
+        {:error, :queue_full}
 
       true ->
         {:ok,
-         %{
-           state
-           | queue: :queue.in({frame, now()}, state.queue),
-             count: state.count + 1,
-             bytes: state.bytes + bytes
-         }}
+         {%{
+            state
+            | queue: :queue.in({frame, now()}, state.queue),
+              count: state.count + 1,
+              bytes: state.bytes + bytes
+          }, framed + bytes + 1}}
+    end
+  end
+
+  # Delivers what is queued, then frames held bytes into the room that made,
+  # until nothing more moves.
+  defp settle(state) do
+    state = deliver(state)
+
+    case state do
+      %{held: {sequence, data}, closed: nil, terminal_sent: false} ->
+        resumed = admit(state, sequence, data)
+        if resumed.held == state.held, do: resumed, else: settle(resumed)
+
+      _ ->
+        state
     end
   end
 
@@ -491,12 +528,12 @@ defmodule Arbor.RPC.Subprocess.Actor do
   end
 
   defp reply(result, state) do
-    state = deliver(state)
+    state = settle(state)
     if state.terminal_sent, do: {:stop, :normal, result, state}, else: {:reply, result, state}
   end
 
   defp noreply(state) do
-    state = deliver(state)
+    state = settle(state)
     if state.terminal_sent, do: {:stop, :normal, state}, else: {:noreply, state}
   end
 
@@ -525,7 +562,8 @@ defmodule Arbor.RPC.Subprocess.Actor do
     result = Guardian.close(state.guardian, state.generation, timeout, mode)
     reason = if result == :ok, do: reason, else: {:cleanup_failed, reason, result}
     Process.send_after(self(), :closed_timeout, state.limits.closed_retention)
-    %{state | closed: reason, cleanup_result: result}
+    # A closed stream takes no more input; bytes still held are not delivered.
+    %{state | closed: reason, cleanup_result: result, held: nil}
   end
 
   defp terminal_now(%{consumer: consumer, terminal_sent: false} = state)

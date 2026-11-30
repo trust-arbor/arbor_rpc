@@ -1,5 +1,13 @@
 defmodule Arbor.RPC.PortEnvironment do
-  @moduledoc "Shared PortEnvironment mechanics."
+  @moduledoc """
+  Builds the environment a child process starts with.
+
+  The default `:isolated` policy passes only a short allowlist of host
+  variables (such as `HOME`, `PATH`, `LANG`, `TMPDIR` and the `LC_*` family)
+  and unsets the rest, so credentials in the host environment do not reach the
+  child. `:inherit` passes the host environment through. Under either policy
+  an explicit `:env` overrides individual variables, and `false` unsets one.
+  """
 
   @isolated_allowlist ~w(
     HOME LANG LOGNAME NIX_SSL_CERT_FILE PATH SHELL SSL_CERT_DIR SSL_CERT_FILE

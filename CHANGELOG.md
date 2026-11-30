@@ -4,6 +4,32 @@
 
 ## 1.0.0-rc.5 — 2026-11-29
 
+- **Behaviour change:** a full frame queue holds the child back instead of
+  closing it. When queued and unacknowledged frames reach `:max_queue_frames`
+  (1024) or `:max_queue_bytes` (4 MiB), the rest of the current chunk waits and
+  its native credit is not returned, so the child blocks on its output pipe
+  until a reader or an acknowledgement makes room. A burst larger than the
+  queue now arrives complete and in order. Before, it closed the child with
+  `:queue_frame_limit` or `:queue_byte_limit`: 2,000 short lines written at
+  once did so even for a `window: 1` subscriber that acknowledged each frame
+  immediately. `:queue_frame_limit` is no longer returned, and
+  `:queue_byte_limit` only for a single frame larger than `:max_queue_bytes`.
+  `Subprocess.capture/2` with a small `:max_queue_frames` succeeds instead of
+  failing. A consumer that stops reading now stalls the child instead of
+  failing it, so rely on your protocol's request timeouts to notice.
+- Performance: concurrent `Subprocess.write/2` callers no longer contend on one
+  shared ETS row. Each pending write is its own row and the count and byte
+  budget is an atomics array; a drain that stops at its 32-write or 5 ms bound
+  is continued in the Actor's next turn rather than at the 25 ms maintenance
+  tick. On one machine, 64 processes writing at once went from about 108 ms to
+  about 5 ms per round, and 8 sustained writers from about 14,000 to about
+  21,000 writes per second. A burst no longer returns a spurious
+  `:backpressure` from retry exhaustion; a reservation racing for the last
+  credit can still be refused.
+- Fix (macOS): a child that exits at the moment cleanup signals it no longer
+  leaves an unconfirmed receipt. `kill` returns `EPERM` for a child that is
+  exiting but not yet waitable, which the helper took as lost ownership. It
+  now keeps the child owned and waits for the exit within the cleanup budget.
 - Fix: a child is no longer closed when the guardian's heartbeat meets a busy
   helper Port. While a large write was still draining into the helper, the
   once-a-second heartbeat was refused with `:backpressure`, which the guardian
@@ -15,6 +41,14 @@
   25 ms. As a precaution, output credit and close commands are retried the
   same way; no failure of those was reproduced. A helper that refuses commands
   for 5 seconds, its owner lease, is still failed with `:backpressure`.
+- The native helper is compiled with `-fstack-protector-strong` and
+  `-D_FORTIFY_SOURCE=2`.
+- Tests: seeded protocol fuzzing of the helper under the address and
+  undefined-behaviour sanitizers, seeded fuzzing of the packet, frame and
+  JSON-RPC parsers, and order-of-magnitude performance guards. See
+  [Development](docs/DEVELOPMENT.md#fuzzing-and-benchmarks).
+- Docs: `Arbor.RPC.JSONRPC`, `StdioFraming`, `PortEnvironment` and `LogSummary`
+  have module documentation.
 
 ## 1.0.0-rc.4 — 2026-10-31
 

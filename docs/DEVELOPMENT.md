@@ -110,6 +110,34 @@ installed/release verdict. Local offline checks may explicitly select independen
 external sources through `ARCHIVE_CONSUMER_EXTERNAL_DEPS`; record that choice
 and also qualify normal Hex resolution before publication.
 
+## Fuzzing and benchmarks
+
+The suite fuzzes the native helper on every run: it builds
+`c_src/subprocess_helper.c` with the address and undefined-behaviour
+sanitizers (falling back to the installed helper where the compiler has none)
+and sends it 150 seeded cases of valid, malformed, stale and truncated owner
+commands. Each case checks that every packet the helper emits is well formed,
+that raw child data never exceeds the credit granted, that the helper exits
+within its budgets without a crash or sanitizer report, and that its child is
+gone. Widen a run before a release, and replay a failure with the seed and
+case it prints:
+
+```sh
+cc -std=c17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+  c_src/subprocess_helper.c -o /tmp/arbor_rpc_helper_sanitized
+ARBOR_RPC_HELPER=/tmp/arbor_rpc_helper_sanitized ARBOR_RPC_FUZZ_CASES=5000 \
+  ARBOR_RPC_FUZZ_SEED=7 python3 -B test/support/native/fuzz_native_protocol.py
+```
+
+`test/arbor_rpc/fuzz_test.exs` does the same for the Elixir parsers that read
+bytes an owner does not control: helper packets, child output frames and
+JSON-RPC messages.
+
+`test/arbor_rpc/subprocess_performance_test.exs` holds order-of-magnitude
+guards that fail only on a structural regression. For numbers, run
+`mix run scripts/bench_subprocess.exs` on an idle machine and compare runs on
+that machine only.
+
 ## Release boundaries
 
 RPC owns its literal version, changelog, source archive and root `v<version>`

@@ -216,15 +216,40 @@ defmodule Arbor.RPC.SubprocessTest do
     assert :ok = Subprocess.close(handle)
   end
 
-  test "count and aggregate bytes reject pressure while preserving accepted prefix" do
-    handle = shell("printf 'a\\nb\\nc\\n'; sleep 1", max_queue_frames: 2)
-    eventually(fn -> Subprocess.stats!(handle).closed end)
-    assert {:ok, "a"} = FramedStream.next(handle, 0)
-    assert {:ok, "b"} = FramedStream.next(handle, 0)
-    assert {:closed, :queue_frame_limit, ""} = FramedStream.next(handle, 0)
+  test "a full queue holds the child back and delivers every frame in order" do
+    handle = shell("printf 'a\\nb\\nc\\n'; exit 7", max_queue_frames: 2)
+    eventually(fn -> Subprocess.stats!(handle).frames == 2 end)
+    # The third frame waits outside the queue; nothing is closed or dropped.
+    refute Subprocess.stats!(handle).closed
+    assert {:ok, "a"} = FramedStream.next(handle, 500)
+    assert {:ok, "b"} = FramedStream.next(handle, 500)
+    assert {:ok, "c"} = FramedStream.next(handle, 500)
+    assert {:closed, {:exit_status, 7}, ""} = FramedStream.next(handle, 1000)
 
     handle = shell("printf 'ab\\ncd\\n'; sleep 1", max_queue_bytes: 3)
+    eventually(fn -> Subprocess.stats!(handle).frames == 1 end)
     assert {:ok, "ab"} = FramedStream.next(handle, 500)
+    assert {:ok, "cd"} = FramedStream.next(handle, 500)
+    assert Subprocess.connected?(handle)
+  end
+
+  test "a burst far past the queue limits reaches a slow subscriber complete" do
+    lines = 5_000
+    handle = shell("yes 0123456789abcdef | head -n #{lines}; exit 3", max_queue_frames: 16)
+    generation = Subprocess.identity(handle)
+    assert :ok = FramedStream.subscribe(handle, self(), window: 1)
+
+    for _ <- 1..lines do
+      assert_receive {:arbor_rpc, ^generation, {:frame, token, "0123456789abcdef"}}, 2_000
+      assert Subprocess.stats!(handle).frames <= 16
+      assert :ok = FramedStream.ack(handle, token)
+    end
+
+    assert_receive {:arbor_rpc, ^generation, {:closed, {:exit_status, 3}, ""}}, 2_000
+  end
+
+  test "a frame larger than the whole queue is an explicit error" do
+    handle = shell("printf 'abcd\\n'; sleep 1", max_queue_bytes: 3)
     assert {:closed, :queue_byte_limit, ""} = FramedStream.next(handle, 500)
   end
 
@@ -250,17 +275,21 @@ defmodule Arbor.RPC.SubprocessTest do
     refute_receive {:arbor_rpc, ^generation, {:closed, _, _}}, 30
   end
 
-  test "acknowledging nothing does not free pressure in the queue" do
+  test "unacknowledged frames count against the queue until they are acknowledged" do
     handle = shell("printf 'a\\n'; sleep 0.05; printf 'b\\nc\\n'; sleep 1", max_queue_frames: 2)
     generation = Subprocess.identity(handle)
     assert :ok = FramedStream.subscribe(handle, self())
     assert_receive {:arbor_rpc, ^generation, {:frame, first, "a"}}, 500
-    eventually(fn -> Subprocess.stats!(handle).closed end)
-    assert %{frames: 2, inflight: 1, queued: 1} = Subprocess.stats!(handle)
+    eventually(fn -> match?(%{frames: 2, inflight: 1, queued: 1}, Subprocess.stats!(handle)) end)
+    # "c" is held back: the in-flight frame still occupies the queue.
+    Process.sleep(30)
+    assert %{frames: 2, inflight: 1, queued: 1, closed: false} = Subprocess.stats!(handle)
     assert :ok = FramedStream.ack(handle, first)
     assert_receive {:arbor_rpc, ^generation, {:frame, second, "b"}}, 500
     assert :ok = FramedStream.ack(handle, second)
-    assert_receive {:arbor_rpc, ^generation, {:closed, :queue_frame_limit, ""}}, 500
+    assert_receive {:arbor_rpc, ^generation, {:frame, third, "c"}}, 500
+    assert :ok = FramedStream.ack(handle, third)
+    assert Subprocess.connected?(handle)
   end
 
   test "a timed-out reader and a dead reader cannot consume a later frame" do
