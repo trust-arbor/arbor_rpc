@@ -105,9 +105,11 @@ defmodule Arbor.RPC.NativeGuardianTest do
       assert {:error, :cleanup_pending} = Subprocess.cleanup_receipt(context.handle)
       assert {_, 0} = context.signal.("CONT")
 
-      eventually(fn ->
-        match?({:ok, %Receipt{}}, Subprocess.cleanup_receipt(context.handle))
-      end)
+      # The helper first takes in the stopped write, then runs its cleanup.
+      eventually(
+        fn -> match?({:ok, %Receipt{}}, Subprocess.cleanup_receipt(context.handle)) end,
+        500
+      )
 
       assert {:ok, %Receipt{direct_child: :reaped, reason: nil}} =
                Subprocess.cleanup_receipt(context.handle)

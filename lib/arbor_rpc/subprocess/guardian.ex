@@ -333,7 +333,8 @@ defmodule Arbor.RPC.Subprocess.Guardian do
   # uncertain outcome; it is not a protocol error.
   defp event({:write_result, sequence, result}, %{timed_out_write: {sequence, context}} = state) do
     WriteAdmission.complete(context, result)
-    %{state | timed_out_write: nil}
+    # As for any acknowledged write, the Port has drained.
+    flush_deferred(%{state | timed_out_write: nil})
   end
 
   defp event({:cleanup, direct?, scope?, status, _signals, child}, state)

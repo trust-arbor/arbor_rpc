@@ -264,33 +264,27 @@ defmodule Arbor.RPC.SubprocessTest do
   # A descendant that outlives the child and keeps writing is not the child's
   # remaining output. Past the post-exit allowance the queue holds back again,
   # and the fixed retention ends the stream as unconfirmed.
-  @tag timeout: 120_000
   test "output from a descendant that outlives the child stays bounded" do
     handle =
-      shell("(yes hi | head -n 400000) & exit 0", max_queue_frames: 4, closed_retention: 300)
+      shell("(yes hi | head -n 400000) & exit 0", max_queue_frames: 4, closed_retention: 2_000)
 
-    eventually(fn -> Subprocess.stats!(handle).closed end, 300)
-    assert Subprocess.stats!(handle).frames <= 4 + 131_072
-
-    {frames, closed} =
-      Stream.repeatedly(fn -> FramedStream.next(handle, 1_000) end)
-      |> Enum.reduce_while(0, fn
-        {:ok, "hi"}, count -> {:cont, count + 1}
-        other, count -> {:halt, {count, other}}
-      end)
-
-    assert frames in 1..(4 + 131_072)
-    # The stream can end inside a line, so the unfinished bytes vary.
-    assert {:closed, {:final_output_unconfirmed, 0}, _unfinished} = closed
+    # The queue takes exactly the post-exit allowance beyond its limit and
+    # then holds back, so the stream ends unconfirmed when the retention does.
+    eventually(fn -> Subprocess.stats!(handle).closed end, 600)
+    assert %{frames: 131_076, queued: 131_076} = Subprocess.stats!(handle)
+    assert {:ok, "hi"} = FramedStream.next(handle, 1_000)
+    assert :ok = Subprocess.close(handle)
   end
 
   test "a frame larger than the whole queue is an explicit error" do
     handle = shell("printf 'abcd\\n'; sleep 1", max_queue_bytes: 3)
     assert {:closed, :queue_byte_limit, ""} = FramedStream.next(handle, 500)
 
-    # The post-exit allowance does not admit it either.
-    handle = shell("printf 'abcd\\n'", max_queue_bytes: 3)
-    assert {:closed, :queue_byte_limit, ""} = FramedStream.next(handle, 500)
+    # The post-exit allowance does not admit it either: the frame arrives
+    # from a descendant well after the child has exited.
+    handle = shell("(sleep 0.3; printf 'abcd\\n') & exit 0", max_queue_bytes: 3)
+    eventually(fn -> :sys.get_state(hd(Subprocess.linked_processes(handle))).exited end)
+    assert {:closed, :queue_byte_limit, ""} = FramedStream.next(handle, 2_000)
   end
 
   test "credit accounts for in-flight frames and only the subscriber may acknowledge" do

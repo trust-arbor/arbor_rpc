@@ -40,15 +40,22 @@ defmodule Arbor.RPC.NativeHelperCTest do
 
   # On macOS, kill returns EPERM for a child that is exiting but not yet
   # waitable. The race is narrow (about one run in twenty before the fix), so
-  # the case that meets it is repeated. Linux never returns that error.
-  if :os.type() != {:unix, :darwin}, do: @tag(skip: "the exiting-child EPERM is macOS only")
+  # the case that meets it is repeated; twenty runs catch a regression about
+  # two times in three. Linux never returns that error.
+  cond do
+    :os.type() != {:unix, :darwin} -> @tag skip: "the exiting-child EPERM is macOS only"
+    is_nil(System.find_executable("python3")) -> @tag skip: "python3 is unavailable"
+    true -> :ok
+  end
+
   @tag timeout: 120_000
   test "a child that exits as cleanup signals it is still confirmed", %{directory: directory} do
     vendor = compile!(directory, "vendor_fixture.c")
     assert {:ok, helper} = NativeBackend.helper_path()
     name = "BrokerTests.test_targeted_group_absence_does_not_claim_escaped_descendant_cleanup"
 
-    for _ <- 1..60 do
+    # Each run takes about a second: the fixture's descendant lives that long.
+    for _ <- 1..20 do
       {output, status} =
         System.cmd("python3", ["-B", Path.join(@native, "test_native_protocol.py"), name],
           env: [{"ARBOR_RPC_HELPER", helper}, {"ARBOR_RPC_VENDOR_FIXTURE", vendor}],

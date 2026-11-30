@@ -119,9 +119,12 @@ defmodule Arbor.RPC.Subprocess.WriteAdmission do
   defp confirm(table, token, entry, fits?, flags, attempts) do
     rows = rows(table)
 
+    # Rows that stand ahead of this one: not the reservations newer than it,
+    # and not rows already finished or withdrawn whose removal is under way.
     ahead =
       Enum.reject(rows, fn {_charge, row} ->
-        row.order > entry.order and :atomics.get(row.phase, 1) == -2
+        phase = :atomics.get(row.phase, 1)
+        phase in [2, 3] or (phase == -2 and row.order > entry.order)
       end)
 
     cond do
