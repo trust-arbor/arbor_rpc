@@ -78,12 +78,15 @@ defmodule Arbor.RPC.Subprocess.WriteAdmissionTest do
       byte_size(second_payload) +
         :erlang.external_size({second_token, %{second | bytes: 9_223_372_036_854_775_807}})
 
-    entries = %{
-      first_token => %{first | data: first_payload, bytes: first_bytes},
-      second_token => %{second | bytes: second_bytes}
-    }
+    budget = WriteAdmission.budget(table)
+    :atomics.put(budget, 1, 2)
+    :atomics.put(budget, 2, first_bytes + second_bytes)
 
-    true = :ets.insert(table, {:budget, 2, first_bytes + second_bytes, false, false, entries})
+    true =
+      :ets.insert(table, [
+        {first_token, %{first | data: first_payload, bytes: first_bytes}},
+        {second_token, %{second | bytes: second_bytes}}
+      ])
 
     try do
       execute = fn data, original_deadline, {^table, token} = context ->
@@ -93,19 +96,13 @@ defmodule Arbor.RPC.Subprocess.WriteAdmissionTest do
         case token do
           ^first_token ->
             assert data == first_payload
-            [{:budget, count, bytes, sealed, wake, current}] = :ets.lookup(table, :budget)
-            unpublished = Map.fetch!(current, second_token)
+            [{^second_token, unpublished}] = :ets.lookup(table, second_token)
             assert unpublished.data == nil
             assert unpublished.phase == second_phase
             assert unpublished.deadline == deadline
             assert unpublished.producer == self()
 
-            true =
-              :ets.insert(
-                table,
-                {:budget, count, bytes, sealed, wake,
-                 Map.put(current, second_token, %{unpublished | data: second_payload})}
-              )
+            true = :ets.insert(table, {second_token, %{unpublished | data: second_payload}})
 
             assert :atomics.compare_exchange(second_phase, 1, -1, 0) == :ok
 
@@ -134,7 +131,7 @@ defmodule Arbor.RPC.Subprocess.WriteAdmissionTest do
 
       assert :atomics.get(first_phase, 1) == 2
       assert :atomics.get(second_phase, 1) == 2
-      assert [{:budget, 0, 0, false, false, %{}}] = :ets.lookup(table, :budget)
+      assert WriteAdmission.entries(table) == []
     after
       :erlang.unalias(first_reply)
       :erlang.unalias(second_reply)
@@ -401,12 +398,12 @@ defmodule Arbor.RPC.Subprocess.WriteAdmissionTest do
     eventually_observed(
       "write entered execution before Actor kill",
       fn ->
-        [{:budget, count, bytes, _sealed, _wake, pending}] = :ets.lookup(table, :budget)
+        stats = WriteAdmission.stats(table)
 
         %{
-          phases: pending |> Map.values() |> Enum.map(&:atomics.get(&1.phase, 1)) |> Enum.sort(),
-          pending_writes: count,
-          pending_write_bytes: bytes,
+          phases: table |> entries() |> Enum.map(&:atomics.get(&1.phase, 1)) |> Enum.sort(),
+          pending_writes: stats.pending_writes,
+          pending_write_bytes: stats.pending_write_bytes,
           producer: Process.info(producer, [:status, :current_function])
         }
       end,
@@ -498,8 +495,7 @@ defmodule Arbor.RPC.Subprocess.WriteAdmissionTest do
   end
 
   defp entries(table) do
-    [{:budget, _count, _bytes, _sealed, _wake, entries}] = :ets.lookup(table, :budget)
-    Map.values(entries)
+    for {_token, entry} <- WriteAdmission.entries(table), do: entry
   end
 
   defp close_proven(handle) do

@@ -288,12 +288,12 @@ defmodule Arbor.RPC.Subprocess.Actor do
 
   @impl true
   def handle_info(:drain_writes, state) do
-    drain_writes(state)
+    continue_drain(drain_writes(state))
     noreply(state)
   end
 
   def handle_info(:maintain_writes, state) do
-    drain_writes(state, false)
+    continue_drain(drain_writes(state, false))
     Process.send_after(self(), :maintain_writes, 25)
     noreply(state)
   end
@@ -379,6 +379,11 @@ defmodule Arbor.RPC.Subprocess.Actor do
       consume_wake
     )
   end
+
+  # A drain is bounded so output keeps flowing; the rest of a backlog is taken
+  # up after the messages already waiting.
+  defp continue_drain(:more), do: send(self(), :drain_writes)
+  defp continue_drain(_done), do: :ok
 
   defp validate_write(data, limit) do
     if :erlang.iolist_size(data) <= limit, do: :ok, else: {:error, :write_too_large}

@@ -1,22 +1,31 @@
 defmodule Arbor.RPC.Subprocess.WriteAdmission do
   @moduledoc false
 
-  # Independent monotonic cells fence payload publication, physical submission
-  # and abandonment even when a budget CAS has to be retried by maintenance.
+  # Each write is one ETS row, `{token, entry}`. Its phase is an atomics cell
+  # that fences payload publication, physical submission and abandonment:
   # -1: reserved, 0: published, 1: executing, 2: conclusive, 3: abandoned,
-  # 4: uncertain physical outcome. Only 2/3 can release retained credit.
-  @attempts 64
+  # 4: uncertain physical outcome. Only 2/3 can release retained credit, and
+  # `:ets.take/2` makes that release happen once.
+  #
+  # The budget is a second atomics array, so producers reserve and release
+  # credit without copying or contending on a shared row: 1: pending count,
+  # 2: pending bytes, 3: sealed, 4: a drain wake is queued. A reservation adds
+  # its charge and takes it back when that passes a limit, so two producers
+  # racing for the last credit can both be refused.
   @maintenance_count 32
   @maintenance_ms 5
+  @count 1
+  @bytes 2
+  @sealed 3
+  @wake 4
 
   def new(generation, limits) do
     table = :ets.new(__MODULE__, [:set, :public, read_concurrency: true, write_concurrency: true])
-    :ets.insert(table, {:budget, 0, 0, false, false, %{}})
 
     :ets.insert(
       table,
       {:limits, generation, limits.max_pending_writes, limits.max_pending_write_bytes,
-       limits.max_write_bytes}
+       limits.max_write_bytes, :atomics.new(4, signed: true)}
     )
 
     table
@@ -28,8 +37,8 @@ defmodule Arbor.RPC.Subprocess.WriteAdmission do
     token = make_ref()
 
     try do
-      with {:ok, size} <- size(table, generation, data),
-           {:ok, entry} <- reserve(table, token, reply, deadline, size),
+      with {:ok, size, limits} <- size(table, generation, data),
+           {:ok, entry} <- reserve(table, limits, token, reply, deadline, size),
            :ok <- publish(table, actor, token, entry, data, deadline) do
         await(table, token, reply, monitor, actor, deadline)
       end
@@ -45,9 +54,9 @@ defmodule Arbor.RPC.Subprocess.WriteAdmission do
 
   defp size(table, generation, data) do
     case :ets.lookup(table, :limits) do
-      [{:limits, ^generation, _count, _bytes, maximum}] ->
+      [{:limits, ^generation, _count, _bytes, maximum, _budget} = limits] ->
         with {:ok, size} <- iodata_size(data) do
-          if size <= maximum, do: {:ok, size}, else: {:error, :write_too_large}
+          if size <= maximum, do: {:ok, size, limits}, else: {:error, :write_too_large}
         end
 
       _ ->
@@ -63,7 +72,8 @@ defmodule Arbor.RPC.Subprocess.WriteAdmission do
     :error, :badarg -> {:error, :invalid_iodata}
   end
 
-  defp reserve(table, token, reply, deadline, size) do
+  defp reserve(table, limits, token, reply, deadline, size) do
+    {:limits, _generation, count_limit, byte_limit, _maximum, budget} = limits
     phase = :atomics.new(2, signed: true)
     :atomics.put(phase, 1, -1)
 
@@ -80,21 +90,43 @@ defmodule Arbor.RPC.Subprocess.WriteAdmission do
     charge = size + :erlang.external_size({token, %{entry | bytes: 9_223_372_036_854_775_807}})
     entry = %{entry | bytes: charge}
 
-    update(table, deadline, fn {:budget, count, bytes, sealed, wake, entries} ->
-      [{:limits, _generation, count_limit, byte_limit, _maximum}] = :ets.lookup(table, :limits)
+    cond do
+      expired?(deadline) ->
+        {:error, :timeout}
 
-      cond do
-        sealed ->
+      sealed?(budget) ->
+        {:error, :closed}
+
+      not charge(budget, count_limit, byte_limit, charge) ->
+        {:error, :backpressure}
+
+      true ->
+        :ets.insert(table, {token, entry})
+
+        # A seal that missed this row leaves it to its producer.
+        if sealed?(budget) do
+          abandon(table, token)
           {:error, :closed}
+        else
+          {:ok, entry}
+        end
+    end
+  end
 
-        count >= count_limit or bytes + charge > byte_limit ->
-          {:error, :backpressure}
+  defp charge(budget, count_limit, byte_limit, charge) do
+    cond do
+      :atomics.add_get(budget, @count, 1) > count_limit ->
+        :atomics.sub(budget, @count, 1)
+        false
 
-        true ->
-          {:ok, {:budget, count + 1, bytes + charge, false, wake, Map.put(entries, token, entry)},
-           entry}
-      end
-    end)
+      :atomics.add_get(budget, @bytes, charge) > byte_limit ->
+        :atomics.sub(budget, @bytes, charge)
+        :atomics.sub(budget, @count, 1)
+        false
+
+      true ->
+        true
+    end
   end
 
   defp publish(table, actor, token, entry, data, deadline) do
@@ -105,38 +137,30 @@ defmodule Arbor.RPC.Subprocess.WriteAdmission do
         do: :binary.copy(binary),
         else: binary
 
+    budget = budget(table)
+
     result =
-      update(table, deadline, fn {:budget, count, bytes, sealed, wake, entries} ->
-        cond do
-          sealed ->
-            {:error, :closed}
+      cond do
+        sealed?(budget) -> {:error, :closed}
+        expired?(deadline) -> {:error, :timeout}
+        :atomics.get(entry.phase, 1) != -1 -> {:error, :timeout}
+        # False when the row was already released.
+        :ets.update_element(table, token, {2, %{entry | data: binary}}) -> :ok
+        true -> {:error, :timeout}
+      end
 
-          not Map.has_key?(entries, token) ->
-            {:error, :timeout}
-
-          :atomics.get(entry.phase, 1) != -1 ->
-            {:error, :timeout}
-
-          true ->
-            {:ok,
-             {:budget, count, bytes, false, wake,
-              Map.put(entries, token, %{entry | data: binary})}, :ok}
-        end
-      end)
-
-    case result do
-      {:ok, :ok} ->
-        if not expired?(deadline) and :atomics.compare_exchange(entry.phase, 1, -1, 0) == :ok do
-          wake(table, actor)
-          :ok
-        else
-          abandon(table, token)
-          {:error, :timeout}
-        end
-
-      error ->
+    cond do
+      result != :ok ->
         abandon(table, token)
-        error
+        result
+
+      not expired?(deadline) and :atomics.compare_exchange(entry.phase, 1, -1, 0) == :ok ->
+        wake(table, actor)
+        :ok
+
+      true ->
+        abandon(table, token)
+        if sealed?(budget), do: {:error, :closed}, else: {:error, :timeout}
     end
   end
 
@@ -164,69 +188,70 @@ defmodule Arbor.RPC.Subprocess.WriteAdmission do
   end
 
   def wake(table, actor) do
-    case update(table, now() + @maintenance_ms, fn
-           {:budget, count, bytes, sealed, false, entries} ->
-             {:ok, {:budget, count, bytes, sealed, true, entries}, true}
-
-           _budget ->
-             {:ok, :unchanged, false}
-         end) do
-      {:ok, true} -> send(actor, :drain_writes)
-      _ -> :ok
-    end
-  end
-
-  def drain(table, execute, consume_wake \\ true) do
-    _ = if consume_wake, do: clear_wake(table)
-    deadline = now() + @maintenance_ms
-
-    entries(table)
-    |> Enum.filter(fn {_token, entry} -> :atomics.get(entry.phase, 1) in [-1, 0, 2, 3] end)
-    |> Enum.sort_by(fn {_token, entry} -> entry.order end)
-    |> Enum.take(@maintenance_count)
-    |> Enum.reduce_while(:ok, fn {token, entry}, :ok ->
-      if expired?(deadline) do
-        {:halt, :ok}
-      else
-        drain_entry(table, token, entry, execute)
-        {:cont, :ok}
-      end
-    end)
-  end
-
-  defp drain_entry(table, token, entry, execute) do
-    _ =
-      cond do
-        :atomics.get(entry.phase, 1) in [2, 3] ->
-          release(table, token)
-
-        expired?(entry.deadline) or not Process.alive?(entry.producer) ->
-          abandon(table, token)
-
-        :atomics.compare_exchange(entry.phase, 1, 0, 1) == :ok ->
-          result = execute_claimed(table, token, entry, execute)
-
-          case result do
-            {:uncertain, error} ->
-              uncertain({table, token}, error)
-
-            {:error, reason} = error
-            when reason in [
-                   :guardian_timeout,
-                   :write_admission_timeout,
-                   :cleanup_status_unavailable
-                 ] ->
-              uncertain({table, token}, error)
-
-            result ->
-              complete(table, token, result)
-          end
-
-        true ->
-          :ok
-      end
+    if :atomics.compare_exchange(budget(table), @wake, 0, 1) == :ok,
+      do: send(actor, :drain_writes)
 
     :ok
+  end
+
+  # Returns `:more` when it stopped at its count or time bound with work it
+  # could still do, so the Actor continues in a later turn instead of leaving
+  # the rest to the maintenance tick.
+  def drain(table, execute, consume_wake \\ true) do
+    _ = if consume_wake, do: :atomics.put(budget(table), @wake, 0)
+    deadline = now() + @maintenance_ms
+
+    {batch, rest} =
+      entries(table)
+      |> Enum.filter(fn {_token, entry} -> :atomics.get(entry.phase, 1) in [-1, 0, 2, 3] end)
+      |> Enum.sort_by(fn {_token, entry} -> entry.order end)
+      |> Enum.split(@maintenance_count)
+
+    {progress, halted} =
+      Enum.reduce_while(batch, {false, false}, fn {token, entry}, {progress, _halted} ->
+        if expired?(deadline),
+          do: {:halt, {progress, true}},
+          else: {:cont, {drain_entry(table, token, entry, execute) or progress, false}}
+      end)
+
+    if progress and (halted or rest != []), do: :more, else: :ok
+  end
+
+  # True when the entry was executed, released or abandoned.
+  defp drain_entry(table, token, entry, execute) do
+    cond do
+      :atomics.get(entry.phase, 1) in [2, 3] ->
+        release(table, token)
+        true
+
+      expired?(entry.deadline) or not Process.alive?(entry.producer) ->
+        abandon(table, token)
+        true
+
+      :atomics.compare_exchange(entry.phase, 1, 0, 1) == :ok ->
+        result = execute_claimed(table, token, entry, execute)
+
+        case result do
+          {:uncertain, error} ->
+            uncertain({table, token}, error)
+
+          {:error, reason} = error
+          when reason in [
+                 :guardian_timeout,
+                 :write_admission_timeout,
+                 :cleanup_status_unavailable
+               ] ->
+            uncertain({table, token}, error)
+
+          result ->
+            complete(table, token, result)
+        end
+
+        true
+
+      true ->
+        false
+    end
   end
 
   defp execute_claimed(
@@ -318,28 +343,20 @@ defmodule Arbor.RPC.Subprocess.WriteAdmission do
   end
 
   defp release(table, token) do
-    update(table, now() + @maintenance_ms, fn {:budget, count, bytes, sealed, wake, entries} ->
-      case Map.fetch(entries, token) do
-        {:ok, entry} ->
-          if :atomics.get(entry.phase, 1) in [2, 3] do
-            {:ok,
-             {:budget, count - 1, bytes - entry.bytes, sealed, wake, Map.delete(entries, token)},
-             :ok}
-          else
-            {:ok, :unchanged, :ok}
-          end
+    with {:ok, entry} <- entry(table, token),
+         true <- :atomics.get(entry.phase, 1) in [2, 3],
+         # Only one caller takes the row, so its credit is returned once.
+         [{^token, entry}] <- :ets.take(table, token) do
+      budget = budget(table)
+      :atomics.sub(budget, @bytes, entry.bytes)
+      :atomics.sub(budget, @count, 1)
+    end
 
-        :error ->
-          {:ok, :unchanged, :ok}
-      end
-    end)
+    :ok
   end
 
   def seal(table) do
-    _ =
-      update(table, now() + @maintenance_ms, fn {:budget, count, bytes, _sealed, wake, entries} ->
-        {:ok, {:budget, count, bytes, true, wake, entries}, :ok}
-      end)
+    :atomics.put(budget(table), @sealed, 1)
 
     Enum.each(entries(table), fn {token, entry} ->
       current = :atomics.get(entry.phase, 1)
@@ -354,66 +371,35 @@ defmodule Arbor.RPC.Subprocess.WriteAdmission do
   end
 
   def stats(table) do
-    [{:budget, count, bytes, sealed, _wake, entries}] = :ets.lookup(table, :budget)
+    budget = budget(table)
 
     %{
-      pending_writes: count,
-      pending_write_bytes: bytes,
-      writes_sealed: sealed,
+      pending_writes: :atomics.get(budget, @count),
+      pending_write_bytes: :atomics.get(budget, @bytes),
+      writes_sealed: sealed?(budget),
       uncertain_writes:
-        Enum.count(entries, fn {_token, entry} -> :atomics.get(entry.phase, 1) == 4 end)
+        Enum.count(entries(table), fn {_token, entry} -> :atomics.get(entry.phase, 1) == 4 end)
     }
   end
 
-  defp clear_wake(table) do
-    update(table, now() + @maintenance_ms, fn {:budget, count, bytes, sealed, _wake, entries} ->
-      {:ok, {:budget, count, bytes, sealed, false, entries}, :ok}
-    end)
+  @doc false
+  def budget(table) do
+    [{:limits, _generation, _count, _bytes, _maximum, budget}] = :ets.lookup(table, :limits)
+    budget
   end
+
+  @doc false
+  def entries(table),
+    do: :ets.select(table, [{{:"$1", :"$2"}, [{:is_reference, :"$1"}], [{{:"$1", :"$2"}}]}])
 
   defp entry(table, token) do
-    case List.keyfind(:ets.lookup(table, :budget), :budget, 0) do
-      {:budget, _count, _bytes, _sealed, _wake, entries} -> Map.fetch(entries, token)
-      nil -> :error
+    case :ets.lookup(table, token) do
+      [{^token, entry}] -> {:ok, entry}
+      [] -> :error
     end
   end
 
-  defp entries(table) do
-    [{:budget, _count, _bytes, _sealed, _wake, entries}] = :ets.lookup(table, :budget)
-    Map.to_list(entries)
-  end
-
-  defp update(table, deadline, operation), do: update(table, deadline, operation, @attempts)
-
-  defp update(_table, _deadline, _operation, 0), do: {:error, :backpressure}
-
-  defp update(table, deadline, operation, attempts) do
-    if expired?(deadline) do
-      {:error, :timeout}
-    else
-      case :ets.lookup(table, :budget) do
-        [old] ->
-          case operation.(old) do
-            {:ok, :unchanged, result} ->
-              {:ok, result}
-
-            {:ok, replacement, result} ->
-              if :ets.select_replace(table, [
-                   {{:budget, :_, :_, :_, :_, :_}, [{:"=:=", :"$_", {:const, old}}],
-                    [{:const, replacement}]}
-                 ]) == 1,
-                 do: {:ok, result},
-                 else: update(table, deadline, operation, attempts - 1)
-
-            error ->
-              error
-          end
-
-        [] ->
-          {:error, :closed}
-      end
-    end
-  end
+  defp sealed?(budget), do: :atomics.get(budget, @sealed) == 1
 
   defp remaining(:infinity), do: :infinity
   defp remaining(deadline), do: max(0, deadline - now())
