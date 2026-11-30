@@ -58,7 +58,7 @@ defmodule Arbor.RPC.Subprocess do
   arbitrary descendant tree. Escaped descendants are outside this contract.
   Actual vendor status, final output/EOF and helper status remain distinct.
   Helper/guardian loss cannot confirm cleanup. Numeric PID diagnostics are not
-  signalling authority; retired unmanaged cleanup is unsupported.
+  signalling authority.
 
   Reviewed C source ships rather than a prebuilt helper. On macOS/Darwin and
   Linux, source installation builds it when a C17 compiler is available; without

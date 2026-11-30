@@ -130,9 +130,7 @@ Repeated close uses that receipt; after expiry/loss it returns
 `:cleanup_status_unavailable`, rather than inventing success. A close-call timeout
 retains its error and force-stops only the matching private Actor generation;
 the Guardian continues owned native cleanup. Guardian/helper death or receipt
-loss is explicitly unconfirmed. The retired private `Subprocess.Cleanup`
-`proof/3`, `run/3` and `after_exit/3` return `:unsupported_unmanaged_cleanup` and
-never signal a supplied numeric identity or close a supplied Port.
+loss is explicitly unconfirmed.
 
 ## Delivery and pressure
 

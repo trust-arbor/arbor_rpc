@@ -50,6 +50,10 @@
   cleanup now starts when the helper takes the close, not while the close is
   waiting. A helper that refuses commands for 5 seconds, its owner lease, is
   still failed with `:backpressure`.
+- **Removed:** the private `Arbor.RPC.Subprocess.Cleanup` module. It was the
+  cleanup used before the native helper, signalling a child by numeric PID.
+  Since the helper took over its `proof/3`, `run/3` and `after_exit/3` only
+  returned `:unsupported_unmanaged_cleanup`, and nothing called them.
 - The native helper is compiled with `-fstack-protector-strong` and
   `-D_FORTIFY_SOURCE=2`.
 - Tests: seeded protocol fuzzing of the helper under the address and

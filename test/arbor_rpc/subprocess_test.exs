@@ -1,7 +1,7 @@
 defmodule Arbor.RPC.SubprocessTest do
   use ExUnit.Case, async: false
   alias Arbor.RPC.{FramedStream, Subprocess}
-  alias Arbor.RPC.Subprocess.{Cleanup, Command}
+  alias Arbor.RPC.Subprocess.Command
 
   @moduletag timeout: 10_000
 
@@ -164,31 +164,6 @@ defmodule Arbor.RPC.SubprocessTest do
     assert alive?(child)
     assert :ok = Subprocess.close(handle)
     eventually(fn -> not alive?(child) end)
-  end
-
-  test "retired unmanaged cleanup never signals a stale or decoy numeric identity" do
-    decoy = shell("exec cat")
-    decoy_pid = Subprocess.os_pid(decoy)
-    port = exited_port()
-
-    assert {:error, :unsupported_unmanaged_cleanup} = Cleanup.proof(port, true, 500)
-
-    # Model PID reuse with a separate, owned live child. Its PID is deliberately
-    # placed in the stale proof only after the original Port's actual exit.
-    assert {:error, :unsupported_unmanaged_cleanup} =
-             Cleanup.run(%{pid: decoy_pid, group: false}, port,
-               cleanup_timeout: 500,
-               term_grace: 100
-             )
-
-    assert {:error, :unsupported_unmanaged_cleanup} =
-             Cleanup.after_exit(%{pid: decoy_pid, group: true}, port, [])
-
-    # The unmanaged fixture has already exited; only its owning test closes it.
-    assert Port.info(port) != nil
-    Port.close(port)
-    assert :ok = Subprocess.write(decoy, "still alive\n")
-    assert {:ok, "still alive"} = FramedStream.next(decoy, 500)
   end
 
   test "immediate lifetime-owner shutdown reaps actors around fast child exit" do
@@ -902,27 +877,6 @@ defmodule Arbor.RPC.SubprocessTest do
       {:closed, {:exit_status, 0}, ""} -> []
       result -> flunk("unexpected environment probe result: #{inspect(result)}")
     end
-  end
-
-  defp exited_port do
-    port =
-      Port.open({:spawn_executable, ~c"/usr/bin/printf"}, [
-        :binary,
-        :use_stdio,
-        :exit_status,
-        :eof,
-        args: ["done"]
-      ])
-
-    receive do
-      {^port, {:exit_status, 0}} = actual_exit -> send(self(), actual_exit)
-    after
-      1000 -> flunk("child did not actually exit")
-    end
-
-    assert {:os_pid, pid} = Port.info(port, :os_pid)
-    assert pid > 1
-    port
   end
 
   defp alive?(pid) do
